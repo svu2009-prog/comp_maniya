@@ -1802,7 +1802,8 @@ validate_socat_unit() {
     [[ "${lines[0]}" == "[Unit]" && "${lines[2]}" == "After=network.target" && "${lines[3]}" == "" && "${lines[4]}" == "[Service]" && "${lines[5]}" == "Type=simple" && "${lines[7]}" == "Restart=always" && "${lines[8]}" == "RestartSec=5" && "${lines[9]}" == "" && "${lines[10]}" == "[Install]" && "${lines[11]}" == "WantedBy=multi-user.target" ]] || return 1
     description=${lines[1]}
     exec_line=${lines[6]}
-    [[ "$description" =~ ^Description=COMP_MANIYA-OWNER\ socat\ IPv4->IPv6\ forward\ port\ ([0-9]{1,5})/(tcp|udp)\ to\ \[[0-9a-fA-F:]+\]:[0-9]{1,5}$ ]] || return 1
+    local description_re='^Description=COMP_MANIYA-OWNER socat IPv4->IPv6 forward port ([0-9]{1,5})/(tcp|udp) to \[[0-9a-fA-F:]+\]:[0-9]{1,5}$'
+    [[ "$description" =~ $description_re ]] || return 1
     desc_port=${BASH_REMATCH[1]}; desc_proto=${BASH_REMATCH[2]}
     [[ "$exec_line" =~ ^ExecStart=socat\ (TCP4|UDP4)-LISTEN:([0-9]{1,5}),bind=0\.0\.0\.0,fork,reuseaddr\ (TCP6|UDP6):\[([0-9a-fA-F:]+)\]:([0-9]{1,5})$ ]] || return 1
     exec_proto=${BASH_REMATCH[1]}; listener=${BASH_REMATCH[2]}; target_ip=${BASH_REMATCH[4]}; target_port=${BASH_REMATCH[5]}
