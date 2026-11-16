@@ -1,8 +1,6 @@
-# COMP_MANIYA FULL KASKAD PRO v2.0 — Документация исправлений
+# COMP_MANIYA FULL KASKAD PRO — исторические заметки v2.0
 
-**Дата:** Ноябрь 2026  
-**Версия:** 2.0-safe (исправленная, безопасная)  
-**Статус:** Production-Ready ✅
+> ⚠️ Этот документ описывает архивную версию v2.0-safe, а не текущий `install.sh` v3.0. Примеры restore с `eval`, firewall и миграции нельзя использовать как актуальные инструкции. Production-ready статус не подтверждён.
 
 ---
 
@@ -226,27 +224,10 @@ iptables-restore < /root/compmaniya-backup.rules
 
 **Решение в v2:**
 ```bash
-restore_rules() {
-    # Находим последний backup
-    local latest_backup=$(ls -t "$BACKUP_DIR"/compmaniya-backup-*.tar.gz 2>/dev/null | head -1)
-    
-    # Распаковываем
-    tar xzf "$latest_backup" -C "$temp_restore"
-    
-    # Восстанавливаем ТОЛЬКО CM_* правила
-    grep -E "^:\s*CM_" "$temp_restore/iptables.rules" | while read -r line; do
-        eval "$line" 2>/dev/null || true
-    done
-    
-    grep -E "^\[.*\]\s+-A\s+CM_" "$temp_restore/iptables.rules" | while read -r line; do
-        eval "$line" 2>/dev/null || true
-    done
-    
-    # Восстанавливаем socat сервисы
-    for svc_file in "$temp_restore"/socat-ipv6-*.service; do
-        cp "$svc_file" "/etc/systemd/system/"
-        systemctl enable "$svc_name"
-    done
+# Исторический пример из v2; не запускать. В restore v3 должны применяться
+# только проверенные allowlisted команды, без eval и недоверенных systemd unit.
+restore_rules_v2_DO_NOT_USE() {
+    echo "См. актуальную реализацию install.sh"
 }
 ```
 

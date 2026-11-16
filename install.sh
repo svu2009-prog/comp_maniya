@@ -10,13 +10,13 @@
 # СТАТУС: Beta Testing ⚠️
 # GIT COMMIT: [будет добавлен автоматически]
 # ===============================
-# КРИТИЧЕСКАЯ ВЕРСИЯ: Исправлены 5 критических уязвимостей безопасности
-# Обязательное обновление с v2.0-safe
+# Релиз beta: изменения firewall/restore требуют проверки на staging
+# Перед production применением сделайте независимый аудит и проверенную резервную копию
 # Автоматическая миграция при первом запуске
 # ===============================
 # BREAKING CHANGES:
 # - Новый формат метаданных правил (добавлен UUID)
-# - MASQUERADE исправлен (по интерфейсу, не по destination)
+# - SNAT должен ограничиваться идентификатором потока перенаправления
 # - Backup/restore переработан (iptables-restore compatible)
 # ===============================
 
@@ -40,10 +40,8 @@ NC='\033[0m'
 CM_VERSION="3.0"
 CM_RULES_FILE="/root/.comp_maniya_rules"
 CM_STATE_DIR="/var/lib/comp_maniya"
+CM_SYSCTL_FILE="/etc/sysctl.d/90-comp-maniya.conf"
 BACKUP_DIR="/root"
-
-# Создание директории состояния
-mkdir -p "$CM_STATE_DIR" 2>/dev/null
 
 # --- СИСТЕМА ЛОГИРОВАНИЯ ---
 
@@ -106,10 +104,11 @@ validate_ipv4() {
 
 validate_ipv6() {
     local ip=$1
+    [[ "$ip" =~ ^[0-9a-fA-F:.]+$ ]] || return 1
     
     # Попытка использовать Python для точной валидации
     if command -v python3 &>/dev/null; then
-        if python3 -c "import ipaddress; ipaddress.IPv6Address('$ip')" 2>/dev/null; then
+        if python3 -c 'import ipaddress, sys; ipaddress.IPv6Address(sys.argv[1])' "$ip" 2>/dev/null; then
             return 0
         else
             return 1
@@ -173,10 +172,10 @@ generate_uuid() {
 # --- METADATA V3 ---
 
 save_rule_metadata_v3() {
-    local proto=$1 in_port=$2 out_port=$3 target_ip=$4 name=$5 uuid=$6
+    local proto=$1 in_port=$2 out_port=$3 target_ip=$4 name=$5 uuid=$6 destination=${7:-$CM_RULES_FILE}
     local timestamp=$(date +%s)
     
-    echo "${proto}|${in_port}|${out_port}|${target_ip}|${name}|${timestamp}|${uuid}" >> "$CM_RULES_FILE"
+    echo "${proto}|${in_port}|${out_port}|${target_ip}|${name}|${timestamp}|${uuid}" >> "$destination"
 }
 
 # --- SSH ПОРТИРОВАНИЕ (3-УРОВНЕВАЯ ПРОВЕРКА) ---
@@ -323,24 +322,28 @@ check_udp_port_reachable() {
 # --- MASQUERADE MANAGEMENT (v3.0 FIX) ---
 
 ensure_masquerade_for_interface() {
-    local iface=$1
-    local marker="COMP_MANIYA:v3:masq:$iface"
-    
-    # Проверка существования MASQUERADE для интерфейса
-    if iptables -t nat -C CM_SNAT_RULES -o "$iface" -j MASQUERADE 2>/dev/null; then
-        log_debug "MASQUERADE для $iface уже существует"
+    local iface=$1 target_ip=$2 proto=$3 in_port=$4 out_port=$5 marker=$6
+    [[ -n "$iface" && -n "$target_ip" && -n "$proto" && -n "$in_port" && -n "$out_port" && -n "$marker" ]] || return 1
+    if [[ ! "$iface" =~ ^[a-zA-Z0-9_.:@-]+$ || "$marker" == *\'* || "$marker" == *\"* ]]; then return 1; fi
+
+    # NAT hook может видеть исходные исходящие соединения; conntrack ограничивает DNAT-поток по original destination port.
+    if iptables -t nat -C CM_SNAT_RULES -p "$proto" -d "$target_ip" -o "$iface" \
+        --dport "$out_port" -m conntrack --ctstate DNAT --ctorigdstport "$in_port" \
+        -m comment --comment "$marker:masq" -j MASQUERADE 2>/dev/null; then
         return 0
     fi
-    
-    # Добавление MASQUERADE
-    if iptables -t nat -A CM_SNAT_RULES -o "$iface" \
-        -m comment --comment "$marker" -j MASQUERADE; then
-        log_success "MASQUERADE добавлен для интерфейса: $iface"
-        return 0
-    else
-        log_error "Ошибка добавления MASQUERADE для $iface"
-        return 1
+    # Firewall fallback: if conntrack match modules are unavailable, abort explicitly rather than installing broad SNAT.
+    if ! iptables -t nat -C CM_SNAT_RULES -p "$proto" -d "$target_ip" -o "$iface" \
+        --dport "$out_port" -m conntrack --ctstate DNAT --ctorigdstport "$in_port" \
+        -m comment --comment "$marker:masq" -j MASQUERADE 2>/dev/null; then
+        if ! iptables -t nat -A CM_SNAT_RULES -p "$proto" -d "$target_ip" -o "$iface" \
+            --dport "$out_port" -m conntrack --ctstate DNAT --ctorigdstport "$in_port" \
+            -m comment --comment "$marker:masq" -j MASQUERADE; then
+            log_error "Не удалось добавить точное SNAT правило (conntrack DNAT match недоступен)"
+            return 1
+        fi
     fi
+    return 0
 }
 
 # --- УПРАВЛЕНИЕ IPTABLES ЦЕПОЧКАМИ (БЕЗОПАСНОСТЬ) ---
@@ -379,8 +382,9 @@ ensure_cm_chains() {
     for entry in "${jumps[@]}"; do
         IFS=':' read -r table parent child <<< "$entry"
         
-        # Проверка существования перехода
-        if iptables -t "$table" -C "$parent" -j "$child" 2>/dev/null; then
+        local jump_marker="COMP_MANIYA:v3:jump:$child"
+        # Проверяем точный собственный переход (включая comment marker).
+        if iptables -t "$table" -C "$parent" -m comment --comment "$jump_marker" -j "$child" 2>/dev/null; then
             log_debug "Переход $parent → $child уже существует"
             continue
         fi
@@ -394,13 +398,13 @@ ensure_cm_chains() {
         
         if [[ $total_rules -gt 0 ]]; then
             # Вставляем перед последним правилом
-            if ! iptables -t "$table" -I "$parent" "$total_rules" -j "$child"; then
+            if ! iptables -t "$table" -I "$parent" "$total_rules" -m comment --comment "$jump_marker" -j "$child"; then
                 log_error "Ошибка добавления перехода $parent → $child"
                 return 1
             fi
         else
             # Если правил нет, просто добавляем в конец
-            if ! iptables -t "$table" -A "$parent" -j "$child"; then
+            if ! iptables -t "$table" -A "$parent" -m comment --comment "$jump_marker" -j "$child"; then
                 log_error "Ошибка добавления перехода $parent → $child"
                 return 1
             fi
@@ -423,6 +427,10 @@ save_rule_metadata() {
 prepare_system() {
     echo -e "${YELLOW}[*] Подготовка системы...${NC}"
     
+    # Создание каталогов и логирования только после проверки root.
+    mkdir -p "$CM_STATE_DIR" 2>/dev/null || return 1
+    init_logging
+
     # Определение реальных SSH портов
     SSH_PORTS=($(get_ssh_ports))
     export SSH_PORTS
@@ -435,22 +443,20 @@ prepare_system() {
         echo -e "${CYAN}[OK] Команда compmaniya установлена${NC}"
     fi
 
-    # Включение IP Forwarding (с проверкой)
-    if ! grep -q "^net.ipv4.ip_forward=1" /etc/sysctl.conf; then
-        echo "net.ipv4.ip_forward=1" >> /etc/sysctl.conf
-        echo -e "${CYAN}[+] IP Forwarding включен${NC}"
+    # Изолированная настройка sysctl; сохраняем прежние значения для uninstall.
+    if [[ ! -f "$CM_STATE_DIR/sysctl.previous" ]]; then
+        local old_forward old_qdisc old_congestion
+        old_forward=$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo 0)
+        old_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo fq_codel)
+        old_congestion=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)
+        printf '%s|%s|%s\n' "$old_forward" "$old_qdisc" "$old_congestion" > "$CM_STATE_DIR/sysctl.previous"
     fi
-    
-    sed -i 's/^#net.ipv4.ip_forward=1/net.ipv4.ip_forward=1/' /etc/sysctl.conf
-
-    # Активация Google BBR (если поддерживается)
-    if ! grep -q "^net.core.default_qdisc=fq" /etc/sysctl.conf; then
-        echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf
-    fi
-    if ! grep -q "^net.ipv4.tcp_congestion_control=bbr" /etc/sysctl.conf; then
-        echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
-    fi
-    sysctl -p > /dev/null 2>&1
+    cat > "$CM_SYSCTL_FILE" <<'EOF'
+net.ipv4.ip_forward=1
+net.core.default_qdisc=fq
+net.ipv4.tcp_congestion_control=bbr
+EOF
+    sysctl -p "$CM_SYSCTL_FILE" >/dev/null 2>&1 || log_warn "Не удалось применить некоторые sysctl параметры"
 
     # Установка зависимостей
     export DEBIAN_FRONTEND=noninteractive
@@ -462,12 +468,9 @@ prepare_system() {
         fi
     fi
     
-    # Создание CM цепочек
-    ensure_cm_chains
-    
-    # Миграция старых правил (если есть)
-    migrate_legacy_rules
-    
+    # Создание CM цепочек и миграция только при успешной подготовке.
+    ensure_cm_chains || { log_error "Не удалось создать firewall цепочки"; return 1; }
+    migrate_legacy_rules || { log_error "Миграция не завершена; остановлено дальнейшее применение изменений"; return 1; }
     echo -e "${GREEN}[OK] Система готова${NC}"
 }
 
@@ -506,6 +509,10 @@ migrate_v2_to_v3() {
     # Счётчик мигрированных правил
     local migrated_count=0
     local failed_count=0
+    local legacy_rules_file="$CM_RULES_FILE"
+    local migrated_rules_file="$CM_STATE_DIR/rules.v3.tmp"
+    : > "$migrated_rules_file"
+    declare -A seen_legacy=()
     
     # Миграция через МЕТАДАННЫЕ (не парсинг iptables!)
     log_info "Миграция правил из метаданных..."
@@ -513,8 +520,16 @@ migrate_v2_to_v3() {
         [[ -z "$proto" ]] && continue
         
         log_info "Обработка: $proto $in_port → $target_ip:$out_port"
+        local legacy_key="$proto|$in_port|$out_port|$target_ip"
+        [[ -n "${seen_legacy[$legacy_key]:-}" ]] && continue
+        seen_legacy[$legacy_key]=1
         
         # Проверка существования правила в CM_DNAT_RULES
+        if [[ "$proto" != "tcp" && "$proto" != "udp" ]] || ! validate_port "$in_port" || ! validate_port "$out_port" || ! validate_ipv4 "$target_ip"; then
+            log_error "Недопустимые метаданные миграции; пропускаю запись"
+            ((failed_count++))
+            continue
+        fi
         if ! iptables -t nat -C CM_DNAT_RULES -p "$proto" --dport "$in_port" \
             -j DNAT --to-destination "$target_ip:$out_port" 2>/dev/null; then
             log_warn "Правило не найдено в CM_DNAT_RULES, пропускаю"
@@ -522,36 +537,40 @@ migrate_v2_to_v3() {
             continue
         fi
         
+        # Получение интерфейса до создания правил.
+        local iface=$(ip route get "$target_ip" 2>/dev/null | grep -oP 'dev \K\S+' | head -1)
+        if [[ -z "$iface" ]]; then
+            log_warn "Не удалось определить интерфейс для $target_ip"
+            ((failed_count++))
+            continue
+        fi
+        
+        # Повторный запуск после частичного сбоя ищет уже перенесённое правило по спецификации iptables.
+        local existing_spec=$(iptables -t nat -S CM_DNAT_RULES 2>/dev/null | grep -F -- "--dport $in_port " | grep -F -- "--to-destination $target_ip:$out_port" | grep -F -- '-m comment --comment "COMP_MANIYA:v3:' | head -1)
+        local existing_marker=$(printf '%s\n' "$existing_spec" | sed -n 's/.*--comment "\(COMP_MANIYA:v3:[^"]*\):dnat".*/\1/p')
+        if [[ -n "$existing_marker" ]]; then
+            local existing_uuid="${existing_marker##*:}"
+            # Сверяем фактические наборы правил через -S, а не -C, чтобы comment match не дал ложного результата.
+            local input_ok fwd_in_ok fwd_out_ok masq_ok=0
+            iptables -S CM_INPUT 2>/dev/null | grep -Fq -- "--comment \"$existing_marker:input\"" && input_ok=1
+            iptables -S CM_FORWARD 2>/dev/null | grep -Fq -- "--comment \"$existing_marker:fwd:in\"" && fwd_in_ok=1
+            iptables -S CM_FORWARD 2>/dev/null | grep -Fq -- "--comment \"$existing_marker:fwd:out\"" && fwd_out_ok=1
+            iptables -t nat -S CM_SNAT_RULES 2>/dev/null | grep -Fq -- "--comment \"$existing_marker:masq\"" && masq_ok=1
+            if [[ $input_ok -eq 1 && $fwd_in_ok -eq 1 && $fwd_out_ok -eq 1 && $masq_ok -eq 1 ]]; then
+                save_rule_metadata_v3 "$proto" "$in_port" "$out_port" "$target_ip" "$name" "$existing_uuid" "$migrated_rules_file"
+                ((migrated_count+=1))
+                continue
+            fi
+            rollback_rule "$proto" "$in_port" "$out_port" "$target_ip" "$iface" "$existing_marker"
+        fi
+        
         # Генерация UUID для маркера
         local uuid=$(generate_uuid)
         local marker="COMP_MANIYA:v3:$uuid"
         
-        # Получение интерфейса
-        local iface=$(ip route get "$target_ip" 2>/dev/null | grep -oP 'dev \K\S+' | head -1)
-        if [[ -z "$iface" ]]; then
-            log_warn "Не удалось определить интерфейс для $target_ip"
-            iface="eth0"  # Fallback
-        fi
-        
-        # Удаление старого правила без маркера
-        iptables -t nat -D CM_DNAT_RULES -p "$proto" --dport "$in_port" \
-            -j DNAT --to-destination "$target_ip:$out_port" 2>/dev/null
-        
-        iptables -D CM_INPUT -p "$proto" --dport "$in_port" -j ACCEPT 2>/dev/null || true
-        
-        iptables -D CM_FORWARD -p "$proto" -d "$target_ip" --dport "$out_port" \
-            -m state --state NEW,ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
-        
-        iptables -D CM_FORWARD -p "$proto" -s "$target_ip" --sport "$out_port" \
-            -m state --state ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
-        
-        # Удаление старого НЕПРАВИЛЬНОГО MASQUERADE (по destination)
-        iptables -t nat -D CM_SNAT_RULES -d "$target_ip" -o "$iface" -j MASQUERADE 2>/dev/null || true
-        iptables -t nat -D CM_SNAT_RULES -d "$target_ip" -j MASQUERADE 2>/dev/null || true
-        
-        # Создание новых правил с маркерами
-        if ! iptables -A CM_INPUT -p "$proto" --dport "$in_port" \
-            -m comment --comment "$marker:input" -j ACCEPT; then
+        # Сначала создаём и проверяем новое правило; старые правила пока не удаляем.
+        # Создание INPUT с маркером; если команда не удалась, старое состояние не меняем.
+        if ! iptables -A CM_INPUT -p "$proto" --dport "$in_port" -m comment --comment "$marker:input" -j ACCEPT; then
             log_error "Ошибка миграции INPUT для порта $in_port"
             ((failed_count++))
             continue
@@ -561,42 +580,75 @@ migrate_v2_to_v3() {
             -m comment --comment "$marker:dnat" \
             -j DNAT --to-destination "$target_ip:$out_port"; then
             log_error "Ошибка миграции DNAT для порта $in_port"
-            iptables -D CM_INPUT -p "$proto" --dport "$in_port" \
-                -m comment --comment "$marker:input" -j ACCEPT 2>/dev/null
+            iptables -D CM_INPUT -p "$proto" --dport "$in_port" -m comment --comment "$marker:input" -j ACCEPT 2>/dev/null || true
             ((failed_count++))
             continue
         fi
         
+        local fwd_in_ok=0
+        local fwd_out_ok=0
         iptables -A CM_FORWARD -p "$proto" -d "$target_ip" --dport "$out_port" \
             -m state --state NEW,ESTABLISHED,RELATED \
-            -m comment --comment "$marker:fwd:in" -j ACCEPT
-        
+            -m comment --comment "$marker:fwd:in" -j ACCEPT && fwd_in_ok=1
         iptables -A CM_FORWARD -p "$proto" -s "$target_ip" --sport "$out_port" \
             -m state --state ESTABLISHED,RELATED \
-            -m comment --comment "$marker:fwd:out" -j ACCEPT
+            -m comment --comment "$marker:fwd:out" -j ACCEPT && fwd_out_ok=1
+        if [[ $fwd_in_ok -ne 1 || $fwd_out_ok -ne 1 ]]; then
+            log_error "Ошибка создания FORWARD правил при миграции"
+            iptables -D CM_FORWARD -p "$proto" -d "$target_ip" --dport "$out_port" -m state --state NEW,ESTABLISHED,RELATED -m comment --comment "$marker:fwd:in" -j ACCEPT 2>/dev/null || true
+            iptables -D CM_FORWARD -p "$proto" -s "$target_ip" --sport "$out_port" -m state --state ESTABLISHED,RELATED -m comment --comment "$marker:fwd:out" -j ACCEPT 2>/dev/null || true
+            iptables -t nat -D CM_DNAT_RULES -p "$proto" --dport "$in_port" -m comment --comment "$marker:dnat" -j DNAT --to-destination "$target_ip:$out_port" 2>/dev/null || true
+            iptables -D CM_INPUT -p "$proto" --dport "$in_port" -m comment --comment "$marker:input" -j ACCEPT 2>/dev/null || true
+            ((failed_count++))
+            continue
+        fi
         
-        # Новый правильный MASQUERADE
-        ensure_masquerade_for_interface "$iface"
+        # Новый точный SNAT
+        if ! ensure_masquerade_for_interface "$iface" "$target_ip" "$proto" "$in_port" "$out_port" "$marker"; then
+            log_error "Ошибка создания SNAT правила"
+            iptables -D CM_FORWARD -p "$proto" -d "$target_ip" --dport "$out_port" -m state --state NEW,ESTABLISHED,RELATED -m comment --comment "$marker:fwd:in" -j ACCEPT 2>/dev/null || true
+            iptables -D CM_FORWARD -p "$proto" -s "$target_ip" --sport "$out_port" -m state --state ESTABLISHED,RELATED -m comment --comment "$marker:fwd:out" -j ACCEPT 2>/dev/null || true
+            iptables -t nat -D CM_DNAT_RULES -p "$proto" --dport "$in_port" -m comment --comment "$marker:dnat" -j DNAT --to-destination "$target_ip:$out_port" 2>/dev/null || true
+            iptables -D CM_INPUT -p "$proto" --dport "$in_port" -m comment --comment "$marker:input" -j ACCEPT 2>/dev/null || true
+            ((failed_count++))
+            continue
+        fi
         
+        # Удаляем прежние немаркированные правила только после успешного нового набора.
+        # Повторные миграции безопасны: не дублируем и не удаляем маркированные правила.
+        local old_rule=$(iptables -t nat -S CM_DNAT_RULES 2>/dev/null | grep -F -- "--dport $in_port " | grep -F -- "--to-destination $target_ip:$out_port" | grep -v 'COMP_MANIYA:v3:' | head -1)
+        if [[ -n "$old_rule" ]]; then
+            iptables -t nat -D CM_DNAT_RULES -p "$proto" --dport "$in_port" -j DNAT --to-destination "$target_ip:$out_port" 2>/dev/null || true
+            iptables -D CM_INPUT -p "$proto" --dport "$in_port" -j ACCEPT 2>/dev/null || true
+            iptables -D CM_FORWARD -p "$proto" -d "$target_ip" --dport "$out_port" -m state --state NEW,ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
+            iptables -D CM_FORWARD -p "$proto" -s "$target_ip" --sport "$out_port" -m state --state ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
+            iptables -t nat -D CM_SNAT_RULES -d "$target_ip" -o "$iface" -j MASQUERADE 2>/dev/null || true
+            iptables -t nat -D CM_SNAT_RULES -d "$target_ip" -j MASQUERADE 2>/dev/null || true
+        fi
+
         # Сохранение метаданных v3
-        save_rule_metadata_v3 "$proto" "$in_port" "$out_port" "$target_ip" "$name" "$uuid"
+        save_rule_metadata_v3 "$proto" "$in_port" "$out_port" "$target_ip" "$name" "$uuid" "$migrated_rules_file"
         
-        ((migrated_count++))
+        ((migrated_count+=1))
         log_success "Мигрировано: $proto $in_port → $target_ip:$out_port"
         
-    done < "$CM_RULES_FILE"
+    done < "$legacy_rules_file"
     
     # Сохранение конфигурации
     netfilter-persistent save >/dev/null 2>&1 || true
     
-    # Создание маркера v3
-    touch "$v3_marker"
-    
+    # Не отмечаем миграцию успешной, пока есть не перенесённые записи.
+    if [[ $failed_count -gt 0 ]]; then
+        log_error "Миграция не завершена: успешных $migrated_count, ошибок $failed_count. Старые метаданные сохранены; исправьте причины ошибок и повторите запуск."
+        return 1
+    fi
+    cp "$legacy_rules_file" "$CM_STATE_DIR/rules.v2.backup" || { log_error "Не удалось сохранить исходные метаданные"; return 1; }
+    mv "$migrated_rules_file" "$CM_RULES_FILE" || { log_error "Не удалось заменить метаданные"; return 1; }
+    touch "$v3_marker" || { cp "$CM_STATE_DIR/rules.v2.backup" "$CM_RULES_FILE"; return 1; }
     log_success "═══════════════════════════════════════════════"
     log_success "  Миграция завершена!"
     log_success "  Успешно: $migrated_count | Ошибок: $failed_count"
     log_success "═══════════════════════════════════════════════"
-    
     return 0
 }
 
@@ -996,8 +1048,17 @@ configure_ipv4_to_ipv6_rule() {
         done
     fi
 
+    if ! validate_ipv6 "$TARGET_IP6" || ! validate_port "$IN_PORT" || ! validate_port "$OUT_PORT" || [[ "$PROTO" != "tcp" && "$PROTO" != "udp" ]]; then
+        log_error "Недопустимые параметры для systemd unit"
+        return 1
+    fi
     local SVC_NAME="socat-ipv6-${IN_PORT}-${PROTO}"
     local SVC_FILE="/etc/systemd/system/${SVC_NAME}.service"
+
+    if [[ -e "$SVC_FILE" ]] && ! grep -Fq 'COMP_MANIYA-OWNER' "$SVC_FILE"; then
+        echo -e "${RED}[ERROR] Имя systemd-службы уже занято сторонним unit: $SVC_NAME${NC}"
+        return 1
+    fi
 
     if [[ "$PROTO" == "tcp" ]]; then
         local SOCAT_CMD="socat TCP4-LISTEN:${IN_PORT},bind=0.0.0.0,fork,reuseaddr TCP6:[${TARGET_IP6}]:${OUT_PORT}"
@@ -1005,9 +1066,10 @@ configure_ipv4_to_ipv6_rule() {
         local SOCAT_CMD="socat UDP4-LISTEN:${IN_PORT},bind=0.0.0.0,fork,reuseaddr UDP6:[${TARGET_IP6}]:${OUT_PORT}"
     fi
 
-    cat > "$SVC_FILE" <<EOF
+    local unit_tmp=$(mktemp)
+    cat > "$unit_tmp" <<EOF
 [Unit]
-Description=socat IPv4->IPv6 forward port ${IN_PORT}/${PROTO} to [${TARGET_IP6}]:${OUT_PORT}
+Description=COMP_MANIYA-OWNER socat IPv4->IPv6 forward port ${IN_PORT}/${PROTO} to [${TARGET_IP6}]:${OUT_PORT}
 After=network.target
 
 [Service]
@@ -1020,14 +1082,25 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
 
+    # Безопасная установка без перезаписи чужого файла по совпавшему имени.
+    if ! install -m 0644 "$unit_tmp" "$SVC_FILE"; then
+        rm -f "$unit_tmp"
+        log_error "Не удалось установить unit-файл"
+        return 1
+    fi
+    rm -f "$unit_tmp"
     systemctl daemon-reload
     if ! systemctl enable "$SVC_NAME" > /dev/null 2>&1; then
         echo -e "${RED}[ERROR] Ошибка при включении сервиса${NC}"
+        systemctl disable "$SVC_NAME" >/dev/null 2>&1 || true
+        rm -f "$SVC_FILE"
+        systemctl daemon-reload
         return 1
     fi
     
     if ! systemctl restart "$SVC_NAME"; then
         echo -e "${RED}[ERROR] Ошибка при запуске socat${NC}"
+        systemctl disable "$SVC_NAME" >/dev/null 2>&1 || true
         rm -f "$SVC_FILE"
         systemctl daemon-reload
         return 1
@@ -1043,14 +1116,20 @@ EOF
         return 1
     fi
 
-    iptables -A CM_INPUT -p "$PROTO" --dport "$IN_PORT" -j ACCEPT
+    if ! iptables -A CM_INPUT -p "$PROTO" --dport "$IN_PORT" -m comment --comment "COMP_MANIYA:socat:$SVC_NAME" -j ACCEPT; then
+        systemctl stop "$SVC_NAME" >/dev/null 2>&1 || true
+        systemctl disable "$SVC_NAME" >/dev/null 2>&1 || true
+        rm -f "$SVC_FILE"
+        systemctl daemon-reload
+        return 1
+    fi
     if ! iptables -D INPUT -p "$PROTO" --dport "$IN_PORT" -j ACCEPT 2>/dev/null; then
         true  # Может не быть старого правила
     fi
     
     # UFW: допустить только если активен
     if command -v ufw &> /dev/null && ufw status | grep -q "Status: active"; then
-        ufw allow "$IN_PORT"/"$PROTO" >/dev/null 2>&1 || true
+        ufw allow "$IN_PORT"/"$PROTO" comment "COMP_MANIYA:socat:$SVC_NAME" >/dev/null 2>&1 || true
     fi
     
     # Проверка доступности целевого IPv6 адреса (файрвол уже открыт)
@@ -1067,11 +1146,11 @@ EOF
         if [[ "$continue_anyway" != "y" ]]; then
             systemctl stop "$SVC_NAME" >/dev/null 2>&1 || true
             systemctl disable "$SVC_NAME" >/dev/null 2>&1 || true
+            iptables -D CM_INPUT -p "$PROTO" --dport "$IN_PORT" -m comment --comment "COMP_MANIYA:socat:$SVC_NAME" -j ACCEPT 2>/dev/null || true
             rm -f "$SVC_FILE"
             systemctl daemon-reload
-            iptables -D CM_INPUT -p "$PROTO" --dport "$IN_PORT" -j ACCEPT 2>/dev/null || true
             if command -v ufw &> /dev/null && ufw status | grep -q "Status: active"; then
-                ufw delete allow "$IN_PORT"/"$PROTO" >/dev/null 2>&1 || true
+                ufw --force delete allow "$IN_PORT/$PROTO" comment "COMP_MANIYA:socat:$SVC_NAME" >/dev/null 2>&1 || true
             fi
             return 1
         fi
@@ -1092,16 +1171,19 @@ EOF
 
 # --- ПРИМЕНЕНИЕ ПРАВИЛ IPTABLES (БЕЗОПАСНО) ---
 
-# Функция отката транзакции
+# Откат только правил с маркерами COMP_MANIYA; shell-код не вычисляется.
+rollback_rule() {
+    local proto=$1 in_port=$2 out_port=$3 target_ip=$4 iface=$5 marker=$6
+    iptables -D CM_INPUT -p "$proto" --dport "$in_port" -m comment --comment "$marker:input" -j ACCEPT 2>/dev/null || true
+    iptables -t nat -D CM_DNAT_RULES -p "$proto" --dport "$in_port" -m comment --comment "$marker:dnat" -j DNAT --to-destination "$target_ip:$out_port" 2>/dev/null || true
+    iptables -D CM_FORWARD -p "$proto" -d "$target_ip" --dport "$out_port" -m state --state NEW,ESTABLISHED,RELATED -m comment --comment "$marker:fwd:in" -j ACCEPT 2>/dev/null || true
+    iptables -D CM_FORWARD -p "$proto" -s "$target_ip" --sport "$out_port" -m state --state ESTABLISHED,RELATED -m comment --comment "$marker:fwd:out" -j ACCEPT 2>/dev/null || true
+    iptables -t nat -D CM_SNAT_RULES -p "$proto" -d "$target_ip" -o "$iface" --dport "$out_port" -m conntrack --ctstate DNAT --ctorigdstport "$in_port" -m comment --comment "$marker:masq" -j MASQUERADE 2>/dev/null || true
+}
+
 execute_rollback() {
-    local -a commands=("$@")
     log_warn "⚠️  Выполнение отката транзакции..."
-    
-    for cmd in "${commands[@]}"; do
-        log_debug "Откат: $cmd"
-        eval "$cmd" 2>/dev/null || true
-    done
-    
+    rollback_rule "$1" "$2" "$3" "$4" "$5" "$6"
     log_error "Откат выполнен, правило не применено"
 }
 
@@ -1109,6 +1191,9 @@ apply_iptables_rules() {
     local proto=$1 in_port=$2 out_port=$3 target_ip=$4 name=$5
     local uuid=$(generate_uuid)
     local marker="COMP_MANIYA:v3:$uuid"
+
+    [[ "$proto" == "tcp" || "$proto" == "udp" ]] && validate_port "$in_port" && validate_port "$out_port" && validate_ipv4 "$target_ip" || { log_error "Недопустимые параметры правила"; return 1; }
+    [[ "$name" != *'|'* && "$name" != *$'\n'* && ${#name} -le 128 ]] || { log_error "Недопустимое имя правила"; return 1; }
 
     if check_rule_port_conflict "$in_port"; then
         log_error "Порт $in_port уже используется в другом правиле COMP_MANIYA"
@@ -1127,7 +1212,6 @@ apply_iptables_rules() {
     log_debug "Исходящий интерфейс: $iface"
     
     # === ТРАНЗАКЦИЯ НАЧАЛО ===
-    local -a rollback_commands=()
     
     # 1. INPUT правило
     if ! iptables -A CM_INPUT -p "$proto" --dport "$in_port" \
@@ -1135,50 +1219,49 @@ apply_iptables_rules() {
         log_error "Ошибка: CM_INPUT"
         return 1
     fi
-    rollback_commands+=("iptables -D CM_INPUT -p '$proto' --dport '$in_port' -m comment --comment '$marker:input' -j ACCEPT")
     
     # 2. DNAT правило
     if ! iptables -t nat -A CM_DNAT_RULES -p "$proto" --dport "$in_port" \
         -m comment --comment "$marker:dnat" \
         -j DNAT --to-destination "$target_ip:$out_port"; then
         log_error "Ошибка: CM_DNAT_RULES"
-        execute_rollback "${rollback_commands[@]}"
+        iptables -D CM_INPUT -p "$proto" --dport "$in_port" -m comment --comment "$marker:input" -j ACCEPT 2>/dev/null || true
         return 1
     fi
-    rollback_commands+=("iptables -t nat -D CM_DNAT_RULES -p '$proto' --dport '$in_port' -m comment --comment '$marker:dnat' -j DNAT --to-destination '$target_ip:$out_port'")
     
     # 3. FORWARD входящее
     if ! iptables -A CM_FORWARD -p "$proto" -d "$target_ip" --dport "$out_port" \
         -m state --state NEW,ESTABLISHED,RELATED \
         -m comment --comment "$marker:fwd:in" -j ACCEPT; then
         log_error "Ошибка: CM_FORWARD (входящее)"
-        execute_rollback "${rollback_commands[@]}"
+        execute_rollback "$proto" "$in_port" "$out_port" "$target_ip" "$iface" "$marker"
         return 1
     fi
-    rollback_commands+=("iptables -D CM_FORWARD -p '$proto' -d '$target_ip' --dport '$out_port' -m state --state NEW,ESTABLISHED,RELATED -m comment --comment '$marker:fwd:in' -j ACCEPT")
     
     # 4. FORWARD исходящее
     if ! iptables -A CM_FORWARD -p "$proto" -s "$target_ip" --sport "$out_port" \
         -m state --state ESTABLISHED,RELATED \
         -m comment --comment "$marker:fwd:out" -j ACCEPT; then
         log_error "Ошибка: CM_FORWARD (исходящее)"
-        execute_rollback "${rollback_commands[@]}"
+        execute_rollback "$proto" "$in_port" "$out_port" "$target_ip" "$iface" "$marker"
         return 1
     fi
-    rollback_commands+=("iptables -D CM_FORWARD -p '$proto' -s '$target_ip' --sport '$out_port' -m state --state ESTABLISHED,RELATED -m comment --comment '$marker:fwd:out' -j ACCEPT")
     
-    # 5. MASQUERADE для интерфейса (ИСПРАВЛЕНО в v3.0)
-    if ! ensure_masquerade_for_interface "$iface"; then
+    # 5. MASQUERADE для точного перенаправляемого потока
+    if ! ensure_masquerade_for_interface "$iface" "$target_ip" "$proto" "$in_port" "$out_port" "$marker"; then
         log_error "Ошибка: MASQUERADE"
-        execute_rollback "${rollback_commands[@]}"
+        execute_rollback "$proto" "$in_port" "$out_port" "$target_ip" "$iface" "$marker"
         return 1
     fi
     
     # 6. UFW (опционально)
+    local ufw_added=0
     if command -v ufw &>/dev/null && ufw status | grep -q "Status: active"; then
-        ufw allow "$in_port/$proto" comment "$marker" >/dev/null 2>&1 || {
+        if ufw allow "$in_port/$proto" comment "$marker" >/dev/null 2>&1; then
+            ufw_added=1
+        else
             log_warn "UFW: не удалось добавить правило"
-        }
+        fi
     fi
     
     # 7. Проверка доступности целевого порта (файрвол уже открыт)
@@ -1193,9 +1276,9 @@ apply_iptables_rules() {
         log_warn "Порт ${target_ip}:${out_port}/${proto} недоступен (возможно, файрвол целевого сервера)."
         read -p "Продолжить всё равно? (y/n): " continue_anyway
         if [[ "$continue_anyway" != "y" ]]; then
-            execute_rollback "${rollback_commands[@]}"
-            if command -v ufw &>/dev/null && ufw status | grep -q "Status: active"; then
-                ufw delete allow "$in_port/$proto" >/dev/null 2>&1 || true
+            execute_rollback "$proto" "$in_port" "$out_port" "$target_ip" "$iface" "$marker"
+            if [[ $ufw_added -eq 1 ]]; then
+                ufw --force delete allow "$in_port/$proto" comment "$marker" >/dev/null 2>&1 || true
             fi
             return 1
         fi
@@ -1334,20 +1417,21 @@ delete_single_rule() {
 
     if [[ "${RULES_TYPE[$rule_num]}" == "socat" ]]; then
         local svc_name="${RULES_LIST[$rule_num]}"
+        local svc_file="/etc/systemd/system/${svc_name}.service"
         local port=$(echo "$svc_name" | grep -oP '(?<=socat-ipv6-)\d+')
         local proto=$(echo "$svc_name" | grep -oP '(?<=socat-ipv6-\d{1,5}-).+')
-        
+        if ! grep -Fq 'COMP_MANIYA-OWNER' "$svc_file"; then
+            echo -e "${RED}[ERROR] Служба не подтверждена как принадлежащая COMP_MANIYA${NC}"
+            return 1
+        fi
         echo -e "${YELLOW}[*] Остановка сервиса ${svc_name}...${NC}"
         systemctl stop "$svc_name" 2>/dev/null || true
         systemctl disable "$svc_name" > /dev/null 2>&1 || true
-        rm -f "/etc/systemd/system/${svc_name}.service"
+        iptables -D CM_INPUT -p "$proto" --dport "$port" -m comment --comment "COMP_MANIYA:socat:$svc_name" -j ACCEPT 2>/dev/null || true
+        rm -f "$svc_file"
         systemctl daemon-reload
-        
-        iptables -D CM_INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
-        
-        # Удалить UFW правило если активен
         if command -v ufw &> /dev/null && ufw status | grep -q "Status: active"; then
-            ufw delete allow "$port"/"$proto" 2>/dev/null || true
+            ufw --force delete allow "$port/$proto" comment "COMP_MANIYA:socat:$svc_name" >/dev/null 2>&1 || true
         fi
         
         netfilter-persistent save > /dev/null 2>&1 || true
@@ -1361,51 +1445,41 @@ delete_single_rule() {
         echo -e "${YELLOW}[*] Удаление правил для ${d_dest}...${NC}"
         
         # 1. Удаление DNAT правила
+        local rule_spec=$(iptables -t nat -S CM_DNAT_RULES 2>/dev/null | grep -F -- "--dport $d_port " | grep -F -- "--to-destination $d_dest" | grep -F -- '-m comment --comment "COMP_MANIYA:v3:' | head -1)
+        local rule_comment=$(printf '%s\n' "$rule_spec" | sed -n 's/.*--comment "\(COMP_MANIYA:v3:[^"]*\):dnat".*/\1/p')
         local dnat_deleted=false
-        if [[ -n "$line_num" ]]; then
-            # Попытка удалить по номеру строки (основной метод)
-            if iptables -t nat -D CM_DNAT_RULES "$line_num" 2>/dev/null; then
-                dnat_deleted=true
-            fi
+        if [[ -n "$rule_comment" ]] && iptables -t nat -D CM_DNAT_RULES -p "$d_proto" --dport "$d_port" -m comment --comment "$rule_comment:dnat" -j DNAT --to-destination "$d_dest" 2>/dev/null; then
+            dnat_deleted=true
         fi
         
         # Fallback: удаление по параметрам (обратная совместимость)
         if [[ "$dnat_deleted" == false ]]; then
-            iptables -t nat -D CM_DNAT_RULES -p "$d_proto" --dport "$d_port" -j DNAT --to-destination "$d_dest" 2>/dev/null || true
+            echo -e "${RED}[ERROR] Не удалось идентифицировать DNAT правило COMP_MANIYA; удаление отменено.${NC}"
+            read -p "Нажмите Enter..."
+            return 1
         fi
         
-        # 2. Удаление CM_INPUT правила
-        local input_line=$(iptables -L CM_INPUT --line-numbers -n 2>/dev/null | grep -E "$d_proto.*dpt:$d_port" | awk '{print $1}' | head -1)
-        if [[ -n "$input_line" ]]; then
-            iptables -D CM_INPUT "$input_line" 2>/dev/null || \
-            iptables -D CM_INPUT -p "$d_proto" --dport "$d_port" -j ACCEPT 2>/dev/null || true
-        else
-            iptables -D CM_INPUT -p "$d_proto" --dport "$d_port" -j ACCEPT 2>/dev/null || true
+        # Удалить связанные правила только по уникальному маркеру COMP_MANIYA.
+        if [[ -n "$rule_comment" ]]; then
+            local route_iface=$(ip route get "$target_ip" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')
+            iptables -t nat -D CM_SNAT_RULES -p "$d_proto" -d "$target_ip" -o "$route_iface" \
+                --dport "$target_port" -m comment --comment "$rule_comment:masq" -j MASQUERADE 2>/dev/null || true
+            iptables -D CM_INPUT -p "$d_proto" --dport "$d_port" -m comment --comment "$rule_comment:input" -j ACCEPT 2>/dev/null || true
+            iptables -D CM_FORWARD -p "$d_proto" -d "$target_ip" --dport "$target_port" -m state --state NEW,ESTABLISHED,RELATED -m comment --comment "$rule_comment:fwd:in" -j ACCEPT 2>/dev/null || true
+            iptables -D CM_FORWARD -p "$d_proto" -s "$target_ip" --sport "$target_port" -m state --state ESTABLISHED,RELATED -m comment --comment "$rule_comment:fwd:out" -j ACCEPT 2>/dev/null || true
         fi
-        
-        # 3. Удаление CM_FORWARD правила (входящее)
-        local fwd_in_line=$(iptables -L CM_FORWARD --line-numbers -n 2>/dev/null | grep -E "$d_proto.*$target_ip.*dpt:$target_port" | grep "NEW" | awk '{print $1}' | head -1)
-        if [[ -n "$fwd_in_line" ]]; then
-            iptables -D CM_FORWARD "$fwd_in_line" 2>/dev/null || \
-            iptables -D CM_FORWARD -p "$d_proto" -d "$target_ip" --dport "$target_port" -m state --state NEW,ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
-        else
-            iptables -D CM_FORWARD -p "$d_proto" -d "$target_ip" --dport "$target_port" -m state --state NEW,ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
-        fi
-        
-        # 4. Удаление CM_FORWARD правила (исходящее)
-        local fwd_out_line=$(iptables -L CM_FORWARD --line-numbers -n 2>/dev/null | grep -E "$d_proto.*$target_ip.*spt:$target_port" | grep "ESTABLISHED" | awk '{print $1}' | head -1)
-        if [[ -n "$fwd_out_line" ]]; then
-            iptables -D CM_FORWARD "$fwd_out_line" 2>/dev/null || \
-            iptables -D CM_FORWARD -p "$d_proto" -s "$target_ip" --sport "$target_port" -m state --state ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
-        else
-            iptables -D CM_FORWARD -p "$d_proto" -s "$target_ip" --sport "$target_port" -m state --state ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
-        fi
-        
+
         # 5. Удалить UFW правило если активен
-        if command -v ufw &> /dev/null && ufw status | grep -q "Status: active"; then
-            ufw delete allow "$d_port"/"$d_proto" 2>/dev/null || true
+        if [[ -n "$rule_comment" ]] && command -v ufw &> /dev/null && ufw status | grep -q "Status: active"; then
+            ufw --force delete allow "$d_port"/"$d_proto" comment "$rule_comment" >/dev/null 2>&1 || true
         fi
         
+        # Удалить только соответствующую запись метаданных (включая UUID v3).
+        if [[ -n "$rule_comment" && -f "$CM_RULES_FILE" ]]; then
+            local rule_uuid="${rule_comment##*:}"
+            awk -F'|' -v uuid="$rule_uuid" 'NF < 7 || $7 != uuid' "$CM_RULES_FILE" > "${CM_RULES_FILE}.tmp" && mv "${CM_RULES_FILE}.tmp" "$CM_RULES_FILE"
+        fi
+
         netfilter-persistent save > /dev/null 2>&1 || true
         echo -e "${GREEN}[OK] Правило удалено.${NC}"
     fi
@@ -1430,16 +1504,19 @@ flush_rules() {
     for svc_file in /etc/systemd/system/socat-ipv6-*.service; do
         [[ -f "$svc_file" ]] || continue
         local svc_name=$(basename "$svc_file" .service)
+        # Не удаляем совпавшие по имени сторонние systemd units.
+        grep -Fq 'COMP_MANIYA-OWNER' "$svc_file" || continue
         local port=$(echo "$svc_name" | grep -oP '(?<=socat-ipv6-)\d+')
         local proto=$(echo "$svc_name" | sed 's/socat-ipv6-[0-9]*-//')
         
         systemctl stop "$svc_name" 2>/dev/null || true
         systemctl disable "$svc_name" > /dev/null 2>&1 || true
+        iptables -D CM_INPUT -p "$proto" --dport "$port" -m comment --comment "COMP_MANIYA:socat:$svc_name" -j ACCEPT 2>/dev/null || true
         rm -f "$svc_file"
         
-        # Удалить UFW правила
+        # Удалить только UFW правило, помеченное как наше.
         if command -v ufw &> /dev/null && ufw status | grep -q "Status: active"; then
-            ufw delete allow "$port"/"$proto" 2>/dev/null || true
+            ufw --force delete allow "$port"/"$proto" comment "COMP_MANIYA:socat:$svc_name" >/dev/null 2>&1 || true
         fi
     done
     systemctl daemon-reload
@@ -1452,9 +1529,9 @@ flush_rules() {
     
     # Удалить UFW правила, созданные этим скриптом
     if command -v ufw &> /dev/null && ufw status | grep -q "Status: active"; then
-        while IFS='|' read -r proto in_port _ _ _; do
-            [[ -z "$proto" ]] && continue
-            ufw delete allow "$in_port"/"$proto" 2>/dev/null || true
+        while IFS='|' read -r proto in_port _ _ _ _ uuid; do
+            [[ -z "$proto" || -z "$uuid" ]] && continue
+            ufw --force delete allow "$in_port/$proto" comment "COMP_MANIYA:v3:$uuid" >/dev/null 2>&1 || true
         done < "$CM_RULES_FILE" 2>/dev/null
     fi
     
@@ -1520,46 +1597,50 @@ check_connection() {
 
 backup_rules_v3() {
     local backup_name="${1:-$(date +%Y%m%d-%H%M%S)}"
+    [[ "$backup_name" =~ ^[A-Za-z0-9._-]+$ ]] || { log_error "Недопустимое имя backup"; return 1; }
     local backup_file="$BACKUP_DIR/compmaniya-backup-${backup_name}.tar.gz"
     local temp_dir=$(mktemp -d)
+    [[ -n "$temp_dir" && -d "$temp_dir" ]] || { log_error "Не удалось создать каталог backup"; return 1; }
     
     log_info "Создание backup: $backup_name"
     
-    # Сохранение iptables в правильном формате для iptables-restore
+    # Проверяем, что сработала вся цепочка экспорта, включая iptables-save в pipeline.
+    local nat_dump filter_dump
+    nat_dump=$(iptables-save -t nat) || { rm -rf -- "$temp_dir"; log_error "Не удалось получить snapshot nat"; return 1; }
+    filter_dump=$(iptables-save -t filter) || { rm -rf -- "$temp_dir"; log_error "Не удалось получить snapshot filter"; return 1; }
     {
         echo "# COMP_MANIYA v3.0 Backup"
         echo "# Created: $(date -R)"
         echo "# Hostname: $(hostname)"
+        echo "# No UFW/Docker parent chains are included"
         echo ""
         
-        # NAT таблица
+        # Экспортируем только собственные цепочки; parent chains / jumps не восстанавливаются.
         echo "*nat"
-        iptables-save -t nat | awk '
-            /^:CM_/ { print; next }
-            /^-A CM_/ { print; next }
-            /^-A PREROUTING.*-j CM_DNAT_RULES/ { print; next }
-            /^-A POSTROUTING.*-j CM_SNAT_RULES/ { print; next }
-        '
+        printf '%s\n' "$nat_dump" | awk '/^:CM_/ || /^-A CM_/ { print }'
         echo "COMMIT"
         echo ""
         
-        # FILTER таблица
         echo "*filter"
-        iptables-save -t filter | awk '
-            /^:CM_/ { print; next }
-            /^-A CM_/ { print; next }
-            /^-A INPUT.*-j CM_INPUT/ { print; next }
-            /^-A FORWARD.*-j CM_FORWARD/ { print; next }
-        '
+        printf '%s\n' "$filter_dump" | awk '/^:CM_/ || /^-A CM_/ { print }'
         echo "COMMIT"
         
     } > "$temp_dir/iptables.rules"
     
-    # Метаданные
+    # Метаданные; пустой snapshot nat/filter не создаёт архив
     [[ -f "$CM_RULES_FILE" ]] && cp "$CM_RULES_FILE" "$temp_dir/rules.metadata"
+    if ! grep -q '^:CM_DNAT_RULES' "$temp_dir/iptables.rules" || ! grep -q '^:CM_INPUT' "$temp_dir/iptables.rules"; then
+        rm -rf -- "$temp_dir"
+        log_error "Snapshot iptables не содержит ожидаемых CM_* цепочек"
+        return 1
+    fi
     
-    # Socat конфигурации
-    cp /etc/systemd/system/socat-ipv6-*.service "$temp_dir/" 2>/dev/null || true
+    # Только созданные этой программой socat unit-файлы.
+    for svc in /etc/systemd/system/socat-ipv6-*.service; do
+        [[ -f "$svc" ]] || continue
+        grep -Fq 'COMP_MANIYA-OWNER' "$svc" || continue
+        cp "$svc" "$temp_dir/"
+    done
     
     # Версия и метаинфо
     cat > "$temp_dir/backup_info.txt" <<EOF
@@ -1570,8 +1651,8 @@ HOSTNAME=$(hostname)
 KERNEL=$(uname -r)
 EOF
     
-    # Контрольные суммы
-    (cd "$temp_dir" && sha256sum * 2>/dev/null > manifest.sha256)
+    # Контрольные суммы — фиксированный список файлов, исключаем manifest от самого себя.
+    (cd "$temp_dir" && find . -maxdepth 1 -type f ! -name manifest.sha256 -printf '%f\n' | sort | xargs -r sha256sum > manifest.sha256) || { rm -rf -- "$temp_dir"; log_error "Не удалось сформировать manifest"; return 1; }
     
     # Архивирование
     if ! tar czf "$backup_file" -C "$temp_dir" . 2>/dev/null; then
@@ -1586,7 +1667,7 @@ EOF
     log_info "Размер: $(du -h "$backup_file" | cut -f1)"
     
     echo -e "${GREEN}[OK] Backup сохранён${NC}"
-    read -p "Нажмите Enter..."
+    [[ -t 0 ]] && { read -p "Нажмите Enter..."; }
     return 0
 }
 
@@ -1596,6 +1677,141 @@ backup_rules() {
 }
 
 # --- RESTORE ---
+
+validate_restore_rules() {
+    local rules_file=$1
+    [[ -s "$rules_file" ]] || return 1
+    local line table= chain proto port orig_port source dest iface marker target_ip target_port ctstate state jtarget i
+    local -A declared=()
+    local saw_nat=0 saw_filter=0 saw_nat_commit=0 saw_filter_commit=0
+    while IFS= read -r line; do
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        case "$line" in
+            \*nat) [[ $saw_nat -eq 0 && $saw_filter -eq 0 ]] || return 1; saw_nat=1; table=nat; continue ;;
+            \*filter) [[ $saw_nat -eq 1 && $saw_filter -eq 0 && $saw_nat_commit -eq 1 ]] || return 1; saw_filter=1; table=filter; continue ;;
+            'COMMIT')
+                if [[ "$table" == nat ]]; then saw_nat_commit=1; else [[ "$table" == filter ]] || return 1; saw_filter_commit=1; fi
+                table=; continue ;;
+        esac
+        [[ -n "$table" ]] || return 1
+        if [[ "$line" =~ ^:([A-Za-z_][A-Za-z0-9_]*)[[:space:]]\[([0-9]+:[0-9]+)\]$ ]]; then
+            chain=${BASH_REMATCH[1]}
+            case "$table:$chain" in nat:CM_DNAT_RULES|nat:CM_SNAT_RULES|filter:CM_INPUT|filter:CM_FORWARD) ;; *) return 1 ;; esac
+            [[ -z "${declared[$table:$chain]:-}" ]] || return 1
+            declared[$table:$chain]=1
+            continue
+        fi
+        [[ "$line" == "-A "* ]] || return 1
+        read -r -a fields <<< "$line"
+        [[ "${fields[0]}" == -A ]] || return 1
+        chain=${fields[1]}
+        case "$table:$chain" in nat:CM_DNAT_RULES|nat:CM_SNAT_RULES|filter:CM_INPUT|filter:CM_FORWARD) ;; *) return 1 ;; esac
+        [[ -n "${declared[$table:$chain]:-}" ]] || return 1
+        proto=; port=; orig_port=; source=; dest=; iface=; marker=; target_ip=; target_port=; ctstate=; state=; jtarget=
+        local -a unknown_tokens=()
+        for ((i=2; i<${#fields[@]}; i++)); do
+            case "${fields[i]}" in
+                -p) ((i+=1)); proto=${fields[i]} ;;
+                --dport) ((i+=1)); port=${fields[i]} ;;
+                --sport) ((i+=1)); port=${fields[i]} ;;
+                --ctorigdstport) ((i+=1)); orig_port=${fields[i]} ;;
+                --ctstate) ((i+=1)); ctstate=${fields[i]} ;;
+                --state) ((i+=1)); state=${fields[i]} ;;
+                -s) ((i+=1)); source=${fields[i]} ;;
+                -d) ((i+=1)); dest=${fields[i]} ;;
+                -o) ((i+=1)); iface=${fields[i]} ;;
+                --to-destination) ((i+=1)); target_ip=${fields[i]%:*}; target_port=${fields[i]##*:} ;;
+                --comment)
+                    ((i+=1))
+                    local raw_marker=${fields[i]}
+                    [[ "$raw_marker" == \"*\" ]] || return 1
+                    marker=${raw_marker:1:${#raw_marker}-2}
+                    [[ "$marker" != *\"* ]] || return 1 ;;
+                -j) ((i+=1)); jtarget=${fields[i]} ;;
+                -m) ((i+=1)); case "${fields[i]}" in comment|conntrack|state|tcp|udp) ;; *) unknown_tokens+=("${fields[i]}") ;; esac ;;
+                *) unknown_tokens+=("${fields[i]}") ;;
+            esac
+        done
+        ((${#unknown_tokens[@]} == 0)) || return 1
+        [[ -n "$jtarget" ]] || return 1
+        [[ "$proto" == tcp || "$proto" == udp ]] || return 1
+        [[ "$port" =~ ^[0-9]+$ ]] || return 1
+        case "$table:$chain:$marker" in
+            filter:CM_INPUT:COMP_MANIYA:v3:*:input)
+                [[ "$jtarget" == ACCEPT && -z "$ctstate" && -z "$state" && -z "$source" && -z "$dest" && -z "$iface" ]] || return 1
+                validate_port "$port" || return 1 ;;
+            nat:CM_DNAT_RULES:COMP_MANIYA:v3:*:dnat)
+                [[ "$jtarget" == DNAT && -z "$source" && -z "$dest" && -z "$iface" ]] || return 1
+                validate_port "$port" && validate_ipv4 "$target_ip" && validate_port "$target_port" || return 1 ;;
+            filter:CM_FORWARD:COMP_MANIYA:v3:*:fwd:in)
+                [[ "$jtarget" == ACCEPT && "$state" == "NEW,ESTABLISHED,RELATED" && -z "$ctstate" && -z "$iface" && -z "$orig_port" ]] || return 1
+                validate_ipv4 "$dest" && validate_port "$port" || return 1 ;;
+            filter:CM_FORWARD:COMP_MANIYA:v3:*:fwd:out)
+                [[ "$jtarget" == ACCEPT && "$state" == "ESTABLISHED,RELATED" && -z "$ctstate" && -z "$iface" && -z "$orig_port" ]] || return 1
+                validate_ipv4 "$source" && validate_port "$port" || return 1 ;;
+            nat:CM_SNAT_RULES:COMP_MANIYA:v3:*:masq)
+                [[ "$jtarget" == MASQUERADE && "$ctstate" == DNAT && -z "$state" && -z "$source" && "$iface" =~ ^[a-zA-Z0-9_.:@-]+$ ]] || return 1
+                validate_ipv4 "$dest" && validate_port "$port" && validate_port "$orig_port" || return 1 ;;
+            filter:CM_FORWARD:COMP_MANIYA:v3:lock:*:drop)
+                [[ "$jtarget" == DROP && "$ctstate" == NEW && -z "$state" && -z "$source" && -z "$iface" && -n "$orig_port" ]] || return 1
+                validate_ipv4 "$dest" && validate_port "$port" && validate_port "$orig_port" || return 1 ;;
+            filter:CM_FORWARD:COMP_MANIYA:v3:lock:*:allow)
+                [[ "$jtarget" == ACCEPT && -z "$ctstate" && -z "$state" && -n "$orig_port" ]] || return 1
+                validate_ipv4 "$dest" && validate_ipv4 "$source" && validate_port "$port" && validate_port "$orig_port" || return 1 ;;
+            filter:CM_INPUT:COMP_MANIYA:socat:socat-ipv6-*)
+                [[ "$marker" == *-tcp || "$marker" == *-udp ]] || return 1
+                [[ "$jtarget" == ACCEPT && -z "$ctstate" && -z "$state" && -z "$source" && -z "$dest" && -z "$iface" ]] || return 1
+                local socat_port=${marker#COMP_MANIYA:socat:socat-ipv6-}; socat_port=${socat_port%%-*}
+                [[ "$port" == "$socat_port" ]] || return 1
+                validate_port "$port" || return 1 ;;
+            *) return 1 ;;
+        esac
+    done < "$rules_file"
+    [[ $saw_nat_commit -eq 1 && $saw_filter_commit -eq 1 ]] || return 1
+    for key in nat:CM_DNAT_RULES nat:CM_SNAT_RULES filter:CM_INPUT filter:CM_FORWARD; do
+        [[ -n "${declared[$key]:-}" ]] || return 1
+    done
+    return 0
+}
+
+validate_restore_archive() {
+    local archive=$1 member
+    local -a members
+    mapfile -t members < <(tar -tzf "$archive" 2>/dev/null) || return 1
+    ((${#members[@]} > 0)) || return 1
+    local -A seen_members=()
+    for member in "${members[@]}"; do
+        [[ "$member" == "./" || "$member" == "./iptables.rules" || "$member" == "./rules.metadata" || "$member" == "./backup_info.txt" || "$member" == "./manifest.sha256" || "$member" =~ ^\./socat-ipv6-[0-9]{1,5}-(tcp|udp)\.service$ ]] || return 1
+        [[ -z "${seen_members[$member]:-}" ]] || return 1
+        seen_members[$member]=1
+    done
+    local member_count=$(tar -tzf "$archive" 2>/dev/null | wc -l)
+    [[ $member_count -le 32 ]] || return 1
+    local total_size=$(tar -tvzf "$archive" 2>/dev/null | awk '{sum += $3} END {print sum+0}')
+    [[ $total_size -le 10485760 ]] || return 1
+    tar -tvzf "$archive" 2>/dev/null | awk 'substr($0,1,1) != "-" && substr($0,1,1) != "d" { exit 1 }' || return 1
+    return 0
+}
+
+validate_socat_unit() {
+    local unit_file=$1 description exec_line listener target_ip target_port unit_name desc_port desc_proto exec_proto
+    local -a lines
+    grep -Fq 'COMP_MANIYA-OWNER' "$unit_file" || return 1
+    mapfile -t lines < "$unit_file"
+    ((${#lines[@]} == 12)) || return 1
+    [[ "${lines[0]}" == "[Unit]" && "${lines[2]}" == "After=network.target" && "${lines[3]}" == "" && "${lines[4]}" == "[Service]" && "${lines[5]}" == "Type=simple" && "${lines[7]}" == "Restart=always" && "${lines[8]}" == "RestartSec=5" && "${lines[9]}" == "" && "${lines[10]}" == "[Install]" && "${lines[11]}" == "WantedBy=multi-user.target" ]] || return 1
+    description=${lines[1]}
+    exec_line=${lines[6]}
+    [[ "$description" =~ ^Description=COMP_MANIYA-OWNER\ socat\ IPv4->IPv6\ forward\ port\ ([0-9]{1,5})/(tcp|udp)\ to\ \[[0-9a-fA-F:]+\]:[0-9]{1,5}$ ]] || return 1
+    desc_port=${BASH_REMATCH[1]}; desc_proto=${BASH_REMATCH[2]}
+    [[ "$exec_line" =~ ^ExecStart=socat\ (TCP4|UDP4)-LISTEN:([0-9]{1,5}),bind=0\.0\.0\.0,fork,reuseaddr\ (TCP6|UDP6):\[([0-9a-fA-F:]+)\]:([0-9]{1,5})$ ]] || return 1
+    exec_proto=${BASH_REMATCH[1]}; listener=${BASH_REMATCH[2]}; target_ip=${BASH_REMATCH[4]}; target_port=${BASH_REMATCH[5]}
+    unit_name=$(basename "$unit_file" .service)
+    [[ "$unit_name" == "socat-ipv6-${desc_port}-${desc_proto}" && "$listener" == "$desc_port" ]] || return 1
+    [[ "$exec_proto" == "TCP4" && "$desc_proto" == "tcp" || "$exec_proto" == "UDP4" && "$desc_proto" == "udp" ]] || return 1
+    [[ "${BASH_REMATCH[3]}" == "TCP6" && "$desc_proto" == "tcp" || "${BASH_REMATCH[3]}" == "UDP6" && "$desc_proto" == "udp" ]] || return 1
+    validate_port "$listener" && validate_ipv6 "$target_ip" && validate_port "$target_port"
+}
 
 restore_rules_v3() {
     local backup_file="${1:-}"
@@ -1613,78 +1829,175 @@ restore_rules_v3() {
     fi
     
     log_info "Восстановление из: $(basename "$backup_file")"
-    echo -e "${YELLOW}Текущие правила будут заменены!${NC}"
-    read -p "Продолжить? (y/n): " confirm
-    [[ "$confirm" != "y" ]] && return 0
+    if ! validate_restore_archive "$backup_file"; then
+        log_error "Архив содержит недопустимые файлы или типы объектов"
+        return 1
+    fi
+    [[ "$(basename "$backup_file")" =~ ^compmaniya-backup-[A-Za-z0-9._-]+\.tar\.gz$ ]] || { log_error "Недопустимое имя архива"; return 1; }
+    if [[ -t 0 ]]; then
+        echo -e "${YELLOW}Текущие правила будут заменены!${NC}"
+        read -p "Продолжить? (y/n): " confirm
+        [[ "$confirm" != "y" ]] && { log_info "Восстановление отменено"; return 0; }
+    else
+        log_info "Non-interactive режим: подтверждение принято"
+    fi
     
     local temp_dir=$(mktemp -d)
-    trap "rm -rf '$temp_dir'" RETURN
+    [[ -n "$temp_dir" && -d "$temp_dir" ]] || { log_error "Не удалось создать каталог распаковки"; return 1; }
+    trap 'rm -rf -- "$temp_dir"' RETURN
     
-    # Распаковка
+    # Архив уже проверен на отсутствие путей traversal; извлекаем фиксированные regular files.
     if ! tar xzf "$backup_file" -C "$temp_dir" 2>/dev/null; then
         log_error "Ошибка распаковки backup"
         return 1
     fi
     
-    # Проверка целостности
-    if [[ -f "$temp_dir/manifest.sha256" ]]; then
-        if ! (cd "$temp_dir" && sha256sum -c manifest.sha256 --quiet 2>/dev/null); then
-            log_error "Backup повреждён! Контрольная сумма не совпадает."
-            return 1
-        fi
-        log_success "Проверка целостности: OK"
-    fi
-    
-    # Safety backup текущего состояния
-    log_info "Создание safety backup..."
-    backup_rules_v3 "pre-restore-$(date +%Y%m%d-%H%M%S)" || {
-        log_error "Не удалось создать safety backup"
+    # Манифест обязателен; проверка защищает от повреждения, но не удостоверяет автора архива.
+    if [[ ! -f "$temp_dir/manifest.sha256" ]] || ! (cd "$temp_dir" && sha256sum -c manifest.sha256 --quiet 2>/dev/null); then
+        log_error "Backup повреждён или не содержит корректного манифеста"
         return 1
-    }
-    
-    # Очистка текущих CM_* правил
-    log_info "Очистка текущих правил..."
-    iptables -F CM_INPUT 2>/dev/null || true
-    iptables -F CM_FORWARD 2>/dev/null || true
-    iptables -t nat -F CM_DNAT_RULES 2>/dev/null || true
-    iptables -t nat -F CM_SNAT_RULES 2>/dev/null || true
-    
-    # Восстановление через iptables-restore (БЕЗ EVAL!)
-    if [[ -f "$temp_dir/iptables.rules" ]]; then
-        log_info "Восстановление iptables правил..."
-        
-        if ! iptables-restore --noflush < "$temp_dir/iptables.rules" 2>/tmp/restore_error.log; then
-            log_error "Ошибка восстановления iptables:"
-            cat /tmp/restore_error.log
-            log_warn "Используйте safety backup для отката"
+    fi
+    log_success "Проверка целостности: OK (манифест не является подписью источника)"
+
+    if [[ ! -f "$temp_dir/iptables.rules" ]] || ! validate_restore_rules "$temp_dir/iptables.rules"; then
+        log_error "Backup содержит недопустимые iptables правила"
+        return 1
+    fi
+    for svc in "$temp_dir"/socat-ipv6-*.service; do
+        [[ -f "$svc" ]] || continue
+        if ! validate_socat_unit "$svc"; then
+            log_error "Backup содержит неподдерживаемый systemd unit: $(basename "$svc")"
             return 1
         fi
-        log_success "Правила iptables восстановлены"
+    done
+    if [[ -f "$temp_dir/rules.metadata" ]] && ! { local metadata_count=0; while IFS='|' read -r m_proto m_in m_out m_ip m_name m_time m_uuid extra; do
+        [[ -z "$m_proto" ]] && continue
+        ((metadata_count += 1))
+        ((metadata_count <= 1000)) || return 1
+        if [[ -z "$m_uuid" ]]; then
+            [[ -z "$extra" && ( "$m_proto" == "tcp" || "$m_proto" == "udp" ) ]] && validate_port "$m_in" && validate_port "$m_out" && validate_ipv4 "$m_ip" && [[ "$m_name" != *'|'* && "$m_name" != *$'\n'* && ${#m_name} -le 128 && "$m_time" =~ ^[0-9]+$ ]] || return 1
+        else
+            [[ -z "$extra" && ( "$m_proto" == "tcp" || "$m_proto" == "udp" ) ]] && validate_port "$m_in" && validate_port "$m_out" && validate_ipv4 "$m_ip" && [[ "$m_name" != *'|'* && "$m_name" != *$'\n'* && ${#m_name} -le 128 && "$m_time" =~ ^[0-9]+$ && "$m_uuid" =~ ^[a-zA-Z0-9-]{8,64}$ ]] || return 1
+        fi
+    done < "$temp_dir/rules.metadata"; }; then
+        log_error "Backup содержит недопустимые метаданные"
+        return 1
     fi
     
-    # Восстановление socat сервисов
-    if ls "$temp_dir"/socat-ipv6-*.service &>/dev/null; then
-        log_info "Восстановление socat сервисов..."
-        for svc in "$temp_dir"/socat-ipv6-*.service; do
-            local svc_name=$(basename "$svc")
-            cp "$svc" "/etc/systemd/system/$svc_name"
-            systemctl daemon-reload
-            systemctl enable "$svc_name" >/dev/null 2>&1
-            systemctl restart "$svc_name"
-            log_success "  ✓ $svc_name"
+    # Rollback helper uses the extracted safety backup, not mutable files at current paths.
+    rollback_restore_state() {
+        local backup_dir=$1 current_svc current_name unit old_svc
+        iptables -F CM_INPUT 2>/dev/null || true
+        iptables -F CM_FORWARD 2>/dev/null || true
+        iptables -t nat -F CM_DNAT_RULES 2>/dev/null || true
+        iptables -t nat -F CM_SNAT_RULES 2>/dev/null || true
+        iptables-restore --noflush < "$backup_dir/iptables.rules" 2>/dev/null || log_error "Откат iptables не завершился"
+        for current_svc in /etc/systemd/system/socat-ipv6-*.service; do
+            [[ -f "$current_svc" ]] || continue
+            grep -Fq 'COMP_MANIYA-OWNER' "$current_svc" || continue
+            current_name=$(basename "$current_svc")
+            if [[ ! -f "$backup_dir/$current_name" ]]; then
+                unit=${current_name%.service}
+                systemctl stop "$unit" 2>/dev/null || true
+                systemctl disable "$unit" 2>/dev/null || true
+                rm -f "$current_svc"
+            fi
         done
+        for old_svc in "$backup_dir"/socat-ipv6-*.service; do
+            [[ -f "$old_svc" ]] || continue
+            current_name=$(basename "$old_svc")
+            install -m 0644 "$old_svc" "/etc/systemd/system/$current_name" || continue
+        done
+        systemctl daemon-reload
+        for old_svc in "$backup_dir"/socat-ipv6-*.service; do
+            [[ -f "$old_svc" ]] || continue
+            unit=$(basename "$old_svc" .service)
+            systemctl enable "$unit" >/dev/null 2>&1 || true
+            systemctl restart "$unit" >/dev/null 2>&1 || log_error "Не удалось перезапустить $unit при откате"
+        done
+        netfilter-persistent save >/dev/null 2>&1 || true
+    }
+
+    # Refuse to overwrite third-party systemd units before touching firewall.
+    for svc in "$temp_dir"/socat-ipv6-*.service; do
+        [[ -f "$svc" ]] || continue
+        local target_unit="/etc/systemd/system/$(basename "$svc")"
+        if [[ -e "$target_unit" ]] && ! grep -Fq 'COMP_MANIYA-OWNER' "$target_unit"; then
+            log_error "Целевой unit принадлежит другому компоненту: $(basename "$target_unit")"
+            return 1
+        fi
+    done
+
+    # Safety snapshot до изменений; ошибки остановят восстановление.
+    log_info "Создание safety backup..."
+    local safety_name="pre-restore-$(date +%Y%m%d-%H%M%S)"
+    backup_rules_v3 "$safety_name" || { log_error "Не удалось создать safety backup"; return 1; }
+    local safety_archive="$BACKUP_DIR/compmaniya-backup-${safety_name}.tar.gz"
+    local rollback_dir=$(mktemp -d) || return 1
+    trap 'rm -rf -- "$temp_dir" "$rollback_dir"' RETURN
+    if ! tar xzf "$safety_archive" -C "$rollback_dir" 2>/dev/null; then
+        log_error "Не удалось развернуть safety backup для отката"
+        return 1
     fi
+    local -a owned_units=()
+    for current_svc in /etc/systemd/system/socat-ipv6-*.service; do
+        [[ -f "$current_svc" ]] || continue
+        grep -Fq 'COMP_MANIYA-OWNER' "$current_svc" || continue
+        owned_units+=("$current_svc")
+    done
+
+    ensure_cm_chains || { log_error "Не удалось подготовить цепочки"; return 1; }
+    iptables -F CM_INPUT && iptables -F CM_FORWARD && iptables -t nat -F CM_DNAT_RULES && iptables -t nat -F CM_SNAT_RULES || { log_error "Не удалось очистить COMP_MANIYA цепочки"; return 1; }
+
+    if ! iptables-restore --noflush < "$temp_dir/iptables.rules" 2>/tmp/restore_error.log; then
+        log_error "Ошибка восстановления iptables:"
+        cat /tmp/restore_error.log
+        rollback_restore_state "$rollback_dir"
+        return 1
+    fi
+
+    # Установить все целевые units до удаления/остановки прежних.
+    local -a new_units=()
+    for svc in "$temp_dir"/socat-ipv6-*.service; do
+        [[ -f "$svc" ]] || continue
+        local svc_name=$(basename "$svc") unit=${svc_name%.service}
+        if ! install -m 0644 "$svc" "/etc/systemd/system/$svc_name"; then
+            log_error "Не удалось установить $svc_name; выполняю откат"
+            rollback_restore_state "$rollback_dir"
+            return 1
+        fi
+        new_units+=("$unit")
+    done
+    systemctl daemon-reload
+    for unit in "${new_units[@]}"; do
+        systemctl enable "$unit" >/dev/null 2>&1 && systemctl restart "$unit" || {
+            log_error "Не удалось активировать $unit; выполняю откат"
+            rollback_restore_state "$rollback_dir"
+            return 1
+        }
+    done
+    for current_svc in "${owned_units[@]}"; do
+        local current_name=$(basename "$current_svc") unit=${current_name%.service}
+        if [[ ! -f "$temp_dir/$current_name" ]]; then systemctl stop "$unit" 2>/dev/null || true; systemctl disable "$unit" 2>/dev/null || true; rm -f "$current_svc"; fi
+    done
+    systemctl daemon-reload
     
     # Восстановление метаданных
     if [[ -f "$temp_dir/rules.metadata" ]]; then
-        cp "$temp_dir/rules.metadata" "$CM_RULES_FILE"
+        if ! cp "$temp_dir/rules.metadata" "$CM_RULES_FILE"; then
+            log_error "Не удалось восстановить метаданные; выполняю откат"
+            rollback_restore_state "$rollback_dir"
+            return 1
+        fi
         log_success "Метаданные восстановлены"
+    else
+        : > "$CM_RULES_FILE"
     fi
     
     netfilter-persistent save >/dev/null 2>&1 || true
     
     log_success "Restore завершён успешно"
-    read -p "Нажмите Enter..."
+    [[ -t 0 ]] && { read -p "Нажмите Enter..."; }
     return 0
 }
 
@@ -1729,9 +2042,14 @@ EOF
     log_info "[1/7] Остановка socat сервисов..."
     for svc in /etc/systemd/system/socat-ipv6-*.service; do
         [[ ! -f "$svc" ]] && continue
+        grep -Fq 'COMP_MANIYA-OWNER' "$svc" || continue
         local svc_name=$(basename "$svc" .service)
         systemctl stop "$svc_name" 2>/dev/null || true
         systemctl disable "$svc_name" 2>/dev/null || true
+        local svc_port=$(echo "$svc_name" | grep -oP '(?<=socat-ipv6-)\d+')
+        local svc_proto=$(echo "$svc_name" | sed 's/socat-ipv6-[0-9]*-//')
+        iptables -D CM_INPUT -p "$svc_proto" --dport "$svc_port" -m comment --comment "COMP_MANIYA:socat:$svc_name" -j ACCEPT 2>/dev/null || true
+        if command -v ufw &>/dev/null; then ufw --force delete allow "$svc_port/$svc_proto" comment "COMP_MANIYA:socat:$svc_name" >/dev/null 2>&1 || true; fi
         rm -f "$svc"
         log_info "  ✓ $svc_name удалён"
     done
@@ -1740,34 +2058,24 @@ EOF
     # Шаг 2/7: UFW правила
     log_info "[2/7] Удаление UFW правил..."
     if command -v ufw &>/dev/null && [[ -f "$CM_RULES_FILE" ]]; then
-        while IFS='|' read -r proto in_port _ _ _ _ _; do
-            [[ -z "$proto" ]] && continue
-            ufw delete allow "$in_port/$proto" 2>/dev/null || true
+        while IFS='|' read -r proto in_port _ _ _ _ uuid; do
+            [[ -z "$proto" || -z "$uuid" ]] && continue
+            ufw --force delete allow "$in_port/$proto" comment "COMP_MANIYA:v3:$uuid" >/dev/null 2>&1 || true
         done < "$CM_RULES_FILE"
     fi
     
-    # Шаг 3/7: Удаление маркированных правил
-    log_info "[3/7] Удаление маркированных правил..."
-    for table in nat filter; do
-        local chains=$(iptables -t "$table" -S 2>/dev/null | grep "COMP_MANIYA:v3" | \
-            sed 's/^-A //' | awk '{print $1}' | sort -u)
-        
-        for chain in $chains; do
-            local rules=$(iptables -t "$table" -S "$chain" 2>/dev/null | \
-                grep -n "COMP_MANIYA:v3" | cut -d: -f1 | sort -rn)
-            
-            for rule_num in $rules; do
-                iptables -t "$table" -D "$chain" "$rule_num" 2>/dev/null || true
-            done
+    # Маркированные filter/nat rules удалятся адресно при очистке собственных цепочек ниже.
+    log_info "[3/7] COMP_MANIYA правила будут очищены только из CM_* цепочек"
+
+    # Удаляем только переходы с точным маркером COMP_MANIYA.
+    log_info "[4/7] Удаление собственных переходов..."
+    for entry in "filter:INPUT:CM_INPUT" "filter:FORWARD:CM_FORWARD" "nat:PREROUTING:CM_DNAT_RULES" "nat:POSTROUTING:CM_SNAT_RULES"; do
+        local table=${entry%%:*} remainder=${entry#*:} parent=${remainder%%:*} child=${remainder##*:}
+        local jump_marker="COMP_MANIYA:v3:jump:$child"
+        while iptables -t "$table" -C "$parent" -m comment --comment "$jump_marker" -j "$child" 2>/dev/null; do
+            iptables -t "$table" -D "$parent" -m comment --comment "$jump_marker" -j "$child" 2>/dev/null || break
         done
     done
-    
-    # Шаг 4/7: Удаление jump правил (КРИТИЧЕСКОЕ ИСПРАВЛЕНИЕ v3.0)
-    log_info "[4/7] Удаление переходов к CM_* цепочкам..."
-    iptables -D INPUT -j CM_INPUT 2>/dev/null || true
-    iptables -D FORWARD -j CM_FORWARD 2>/dev/null || true
-    iptables -t nat -D PREROUTING -j CM_DNAT_RULES 2>/dev/null || true
-    iptables -t nat -D POSTROUTING -j CM_SNAT_RULES 2>/dev/null || true
     
     # Шаг 5/7: Удаление CM_* цепочек
     log_info "[5/7] Удаление CM_* цепочек..."
@@ -1775,18 +2083,28 @@ EOF
     iptables -F CM_FORWARD 2>/dev/null || true
     iptables -t nat -F CM_DNAT_RULES 2>/dev/null || true
     iptables -t nat -F CM_SNAT_RULES 2>/dev/null || true
+    if [[ -f "$CM_RULES_FILE" ]]; then
+        while IFS='|' read -r proto in_port _ _ _ _ uuid; do
+            [[ -z "$proto" || -z "$uuid" ]] && continue
+            if command -v ufw &>/dev/null; then ufw --force delete allow "$in_port/$proto" comment "COMP_MANIYA:v3:$uuid" >/dev/null 2>&1 || true; fi
+        done < "$CM_RULES_FILE"
+    fi
     
     iptables -X CM_INPUT 2>/dev/null || true
     iptables -X CM_FORWARD 2>/dev/null || true
     iptables -t nat -X CM_DNAT_RULES 2>/dev/null || true
     iptables -t nat -X CM_SNAT_RULES 2>/dev/null || true
     
-    # Шаг 6/7: sysctl конфигурация
+    # Шаг 6/7: sysctl конфигурация и восстановление предыдущих значений.
     log_info "[6/7] Удаление sysctl конфигурации..."
-    if [[ -f "/etc/sysctl.d/90-comp-maniya.conf" ]]; then
-        rm -f "/etc/sysctl.d/90-comp-maniya.conf"
-        sysctl -p /etc/sysctl.conf >/dev/null 2>&1 || true
+    if [[ -f "$CM_STATE_DIR/sysctl.previous" ]]; then
+        IFS='|' read -r old_forward old_qdisc old_congestion < "$CM_STATE_DIR/sysctl.previous"
+        if [[ "$old_forward" =~ ^[01]$ && "$old_qdisc" =~ ^[A-Za-z0-9_-]+$ && "$old_congestion" =~ ^[A-Za-z0-9_-]+$ ]]; then
+            printf 'net.ipv4.ip_forward=%s\nnet.core.default_qdisc=%s\nnet.ipv4.tcp_congestion_control=%s\n' "$old_forward" "$old_qdisc" "$old_congestion" > "$CM_SYSCTL_FILE"
+            sysctl -p "$CM_SYSCTL_FILE" >/dev/null 2>&1 || true
+        fi
     fi
+    rm -f "$CM_SYSCTL_FILE"
     
     # Шаг 7/7: Файлы
     log_info "[7/7] Удаление файлов..."
@@ -1811,6 +2129,7 @@ EOF
     
     # Финальное сохранение
     netfilter-persistent save >/dev/null 2>&1 || true
+    sysctl --system >/dev/null 2>&1 || true
     
     echo ""
     log_success "════════════════════════════════════════════════"
@@ -1958,23 +2277,29 @@ lock_port_to_ip() {
         return
     fi
 
-    # Правила в CM_FORWARD цепочке (где проходит DNAT трафик)
-    # Позволить только указанному IP для данного целевого адреса:порта
+    # Ограничиваем только конкретный DNAT поток по исходному входному порту.
     echo -e "${YELLOW}[*] Добавление правила...${NC}"
-    
-    if ! iptables -I CM_FORWARD -p "$PROTO" -s "$CLIENT_IP" -d "$TARGET_IP" \
-        --dport "$OUT_PORT" -m state --state NEW,ESTABLISHED,RELATED -j ACCEPT; then
-        echo -e "${RED}[ERROR] Ошибка при добавлении разрешающего правила${NC}"
+
+    # Ищем собственное DNAT правило по точному маркеру, а не по частичной спецификации.
+    local dnat_spec=$(iptables -t nat -S CM_DNAT_RULES 2>/dev/null | grep -F -- "--dport $IN_PORT " | grep -F -- "--to-destination $TARGET_IP:$OUT_PORT" | grep -F -- '-m comment --comment "COMP_MANIYA:v3:' | head -1)
+    if [[ -z "$dnat_spec" ]]; then
+        echo -e "${RED}[ERROR] Совпадающее маркированное правило COMP_MANIYA не найдено${NC}"
         read -p "Нажмите Enter..."
         return
     fi
-
-    # Блокировать всех остальных для этого целевого адреса:порта
-    if ! iptables -A CM_FORWARD -p "$PROTO" -d "$TARGET_IP" \
-        --dport "$OUT_PORT" -m state --state NEW -j DROP; then
+    local lock_id="$(generate_uuid)"
+    local lock_marker="COMP_MANIYA:v3:lock:${lock_id}"
+    if ! iptables -I CM_FORWARD 1 -p "$PROTO" -d "$TARGET_IP" --dport "$OUT_PORT" \
+        -m conntrack --ctstate NEW --ctorigdstport "$IN_PORT" -m comment --comment "$lock_marker:drop" -j DROP; then
         echo -e "${RED}[ERROR] Ошибка при добавлении блокирующего правила${NC}"
-        iptables -D CM_FORWARD -p "$PROTO" -s "$CLIENT_IP" -d "$TARGET_IP" \
-            --dport "$OUT_PORT" -m state --state NEW,ESTABLISHED,RELATED -j ACCEPT 2>/dev/null
+        read -p "Нажмите Enter..."
+        return
+    fi
+    if ! iptables -I CM_FORWARD 1 -p "$PROTO" -d "$TARGET_IP" -s "$CLIENT_IP" \
+        --dport "$OUT_PORT" -m conntrack --ctorigdstport "$IN_PORT" -m comment --comment "$lock_marker:allow" -j ACCEPT; then
+        echo -e "${RED}[ERROR] Ошибка при добавлении разрешающего правила${NC}"
+        iptables -D CM_FORWARD -p "$PROTO" -d "$TARGET_IP" --dport "$OUT_PORT" \
+            -m conntrack --ctorigdstport "$IN_PORT" -m comment --comment "$lock_marker:drop" -j DROP 2>/dev/null || true
         read -p "Нажмите Enter..."
         return
     fi
@@ -2071,24 +2396,14 @@ show_menu() {
 case "${1:-}" in
     --version|-v)
         echo "COMP_MANIYA FULL KASKAD PRO"
-        echo "Version: 2.0-safe"
-        echo "Release date: 2026-11-02"
-        echo "Git commit: 53a6dd2"
-        echo "Status: Production Ready ✅"
-        echo ""
-        echo "Основные изменения в v2.0:"
-        echo "  • 8 критических исправлений firewall архитектуры"
-        echo "  • 6 дополнительных улучшений"
-        echo "  • Изолированные CM_* цепочки iptables"
-        echo "  • 3-уровневая SSH защита"
-        echo "  • Полная обработка ошибок"
-        echo "  • Встроенная справка"
+        echo "Version: $CM_VERSION"
+        echo "Status: Beta Testing"
         echo ""
         echo "Для справки: compmaniya --help"
         exit 0
         ;;
     --help|-h)
-        echo "COMP_MANIYA FULL KASKAD PRO v2.0-safe"
+        echo "COMP_MANIYA FULL KASKAD PRO v${CM_VERSION}"
         echo ""
         echo "Использование: compmaniya [ОПЦИЯ]"
         echo ""
@@ -2099,7 +2414,7 @@ case "${1:-}" in
         echo "  --status         Статус текущих правил"
         echo "  --list-rules     Список активных правил"
         echo "  --backup         Создать backup"
-        echo "  --restore        Восстановить из backup"
+        echo "  --restore [FILE] Восстановить из указанного backup (или последнего)"
         echo ""
         echo "Примеры:"
         echo "  compmaniya                  # Открыть меню"
@@ -2107,7 +2422,7 @@ case "${1:-}" in
         echo "  compmaniya --status         # Показать статус"
         echo "  compmaniya --list-rules     # Список правил"
         echo ""
-        echo "Для получения справки внутри меню выберите опцию 20 (Help)"
+        echo "Для получения справки внутри меню выберите опцию 18 (Help)"
         echo ""
         echo "Поддержка:"
         echo "  📧 Telegram: https://t.me/computerchik"
@@ -2117,19 +2432,18 @@ case "${1:-}" in
         ;;
     --status)
         echo -e "${CYAN}╔════════════════════════════════════════╗${NC}"
-        echo -e "${CYAN}║     СТАТУС COMP_MANIYA v2.0-safe       ║${NC}"
+        echo -e "${CYAN}║     СТАТУС COMP_MANIYA v${CM_VERSION}       ║${NC}"
         echo -e "${CYAN}╚════════════════════════════════════════╝${NC}"
         echo ""
-        echo -e "${YELLOW}Версия:${NC} 2.0-safe"
+        echo -e "${YELLOW}Версия:${NC} ${CM_VERSION}"
         echo -e "${YELLOW}Дата релиза:${NC} 2026-11-02"
-        echo -e "${YELLOW}Статус:${NC} Production Ready ✅"
-        echo -e "${YELLOW}Git commit:${NC} 53a6dd2"
+        echo -e "${YELLOW}Статус:${NC} Beta Testing"
         echo ""
         echo -e "${CYAN}Активные CM_* цепочки:${NC}"
-        iptables -L CM_INPUT -n 2>/dev/null | head -2 && echo "[✓] CM_INPUT существует" || echo "[✗] CM_INPUT не найдена"
-        iptables -L CM_FORWARD -n 2>/dev/null | head -2 && echo "[✓] CM_FORWARD существует" || echo "[✗] CM_FORWARD не найдена"
-        iptables -t nat -L CM_DNAT_RULES -n 2>/dev/null | head -2 && echo "[✓] CM_DNAT_RULES существует" || echo "[✗] CM_DNAT_RULES не найдена"
-        iptables -t nat -L CM_SNAT_RULES -n 2>/dev/null | head -2 && echo "[✓] CM_SNAT_RULES существует" || echo "[✗] CM_SNAT_RULES не найдена"
+        if iptables -L CM_INPUT -n >/dev/null 2>&1; then echo "[✓] CM_INPUT существует"; else echo "[✗] CM_INPUT не найдена"; fi
+        if iptables -L CM_FORWARD -n >/dev/null 2>&1; then echo "[✓] CM_FORWARD существует"; else echo "[✗] CM_FORWARD не найдена"; fi
+        if iptables -t nat -L CM_DNAT_RULES -n >/dev/null 2>&1; then echo "[✓] CM_DNAT_RULES существует"; else echo "[✗] CM_DNAT_RULES не найдена"; fi
+        if iptables -t nat -L CM_SNAT_RULES -n >/dev/null 2>&1; then echo "[✓] CM_SNAT_RULES существует"; else echo "[✗] CM_SNAT_RULES не найдена"; fi
         echo ""
         echo -e "${CYAN}Socat сервисы (IPv4→IPv6):${NC}"
         systemctl list-units --all "*socat-ipv6*" --no-pager 2>/dev/null | grep socat | wc -l | xargs -I {} echo "[·] Найдено {} сервисов"
@@ -2141,21 +2455,22 @@ case "${1:-}" in
         ;;
     --list-rules)
         check_root
-        prepare_system
+        prepare_system || exit 1
         list_active_rules
         exit 0
         ;;
     --backup)
         check_root
-        prepare_system
+        prepare_system || exit 1
         backup_rules
         exit 0
         ;;
     --restore)
         check_root
-        prepare_system
-        restore_rules
-        exit 0
+        [[ $# -le 2 ]] || { echo "Использование: compmaniya --restore [FILE]" >&2; exit 2; }
+        prepare_system || exit 1
+        restore_rules "${2:-}"
+        exit $?
         ;;
     "")
         # Обычный запуск без параметров
@@ -2169,5 +2484,5 @@ esac
 
 # Основной запуск
 check_root
-prepare_system
+prepare_system || exit 1
 show_menu

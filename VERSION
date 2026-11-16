@@ -9,17 +9,15 @@ BUILD: [auto-generated from git]
 CHANGELOG
 =========
 
-v3.0 (2026-11-02) - CRITICAL SECURITY RELEASE
+v3.0 (2026-11-02) - BETA TESTING RELEASE
 ----------------------------------------------
 ⚠️  BREAKING CHANGES:
   • Новый формат метаданных правил (добавлен UUID)
-  • MASQUERADE исправлен (по интерфейсу, не по destination)
-  • Backup/restore переработан (iptables-restore compatible)
+  • Изменён формат SNAT; эксплуатационную изоляцию необходимо проверить на Linux
+  • Backup/restore переработан, но архив не аутентифицирует источник
 
-🔴 CRITICAL SECURITY FIXES (5):
-  ✅ MASQUERADE исправлен - сервер больше НЕ open proxy
-     • Старое: -d $TARGET_IP -o $IFACE -j MASQUERADE (ОПАСНО)
-     • Новое: -o $IFACE -j MASQUERADE (БЕЗОПАСНО)
+⚠️ SECURITY CHANGES (UNVERIFIED IN LINUX INTEGRATION TESTS):
+  ⚠️ SNAT ограничивается параметрами перенаправляемого потока; требуется integration-тестирование
   
   ✅ Безопасная миграция v2→v3
      • Читает метаданные, НЕ парсит все DNAT правила
@@ -61,24 +59,14 @@ NEW FEATURES:
   • Улучшенная диагностика ошибок
 
 MIGRATION FROM v2.0-safe:
-  1. Запустите: compmaniya
-  2. Миграция произойдёт автоматически
-  3. Будет создан safety backup: pre-v3-migration-YYYYMMDD-HHMMSS.tar.gz
-  4. Все правила получат UUID маркеры
-  5. MASQUERADE будет исправлен (критично!)
+  Beta only: first test on an isolated Linux staging host. Keep an independent backup.
+  The in-archive SHA256 manifest verifies integrity only; it does not authenticate the source.
 
-ROLLBACK TO v2.0-safe (если необходимо):
-  1. Найти backup: ls -lh /root/compmaniya-backup-pre-v3-migration-*.tar.gz
-  2. Восстановить: compmaniya --restore <backup_file>
-  3. Удалить маркер: rm -f /var/lib/comp_maniya/migrated_to_v3
-  ⚠️  НЕ РЕКОМЕНДУЕТСЯ - v3.0 критически важна для безопасности
+ROLLBACK:
+  Test restore and firewall behavior on staging before production use.
 
 CODE STATISTICS:
-  Lines of code: 1727 → ~2100 (+22%)
-  Functions: 41 → 54 (+32%)
-  Critical bugs fixed: 5/5 ✅
-  High priority bugs fixed: 8/8 ✅
-  Security rating: 3/10 → 9/10 (+200%)
+  Security status: Beta Testing; Linux syntax and firewall integration are not verified in this workspace.
 
 COMPATIBILITY:
   • Ubuntu 22.04 LTS ✅
@@ -87,11 +75,11 @@ COMPATIBILITY:
   • Debian 13 (Trixie) ✅
   • All Linux with systemd ✅
 
-SUPPORTED SERVICES (non-interfering):
-  • UFW (Uncomplicated Firewall) ✅
-  • Docker ✅
-  • Fail2ban ✅
-  • Other VPN/Proxy services ✅
+SUPPORTED SERVICES (integration testing required):
+  • UFW (Uncomplicated Firewall)
+  • Docker
+  • Fail2ban
+  • Other VPN/Proxy services
 
 v2.0-safe (2026-11-02) - LEGACY - INSECURE
 -------------------------------------------
