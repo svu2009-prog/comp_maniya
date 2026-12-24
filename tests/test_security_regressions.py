@@ -60,8 +60,9 @@ class SecurityRegressionTests(unittest.TestCase):
     def test_restore_rules_validator_enforces_allowlist(self):
         self.assertIn('unknown_tokens+=("${fields[i]}")', SCRIPT)
         self.assertIn('[[ -n "$jtarget" ]] || return 1', SCRIPT)
-        self.assertIn('"$state" == "NEW,ESTABLISHED,RELATED"', SCRIPT)
-        self.assertIn('"$ctstate" == DNAT', SCRIPT)
+        self.assertIn('validate_restore_state_set "$state_value" NEW ESTABLISHED RELATED', SCRIPT)
+        self.assertIn('validate_restore_state_set "$state_value" ESTABLISHED RELATED', SCRIPT)
+        self.assertIn('"$state_value" == DNAT', SCRIPT)
         self.assertIn('"$port" == "$socat_port" ]] || return 1', SCRIPT)
         self.assertIn('comment|conntrack|state|tcp|udp', SCRIPT)
 

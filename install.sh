@@ -1678,10 +1678,29 @@ backup_rules() {
 
 # --- RESTORE ---
 
+validate_restore_state_set() {
+    local value=$1
+    shift
+    [[ -n "$value" && $# -gt 0 ]] || return 1
+    local -a items=()
+    local -A seen=()
+    local item
+    IFS=, read -r -a items <<< "$value"
+    ((${#items[@]} > 0 && ${#items[@]} == $#)) || return 1
+    for item in "${items[@]}"; do
+        [[ -n "$item" && -z "${seen[$item]:-}" ]] || return 1
+        seen[$item]=1
+    done
+    for item in "$@"; do
+        [[ -n "${seen[$item]:-}" ]] || return 1
+    done
+    return 0
+}
+
 validate_restore_rules() {
     local rules_file=$1
     [[ -s "$rules_file" ]] || return 1
-    local line table= chain proto port orig_port source dest iface marker target_ip target_port ctstate state jtarget i
+    local line table= chain proto port orig_port source dest iface marker target_ip target_port ctstate state state_value jtarget i
     local -A declared=()
     local saw_nat=0 saw_filter=0 saw_nat_commit=0 saw_filter_commit=0
     while IFS= read -r line; do
@@ -1707,7 +1726,7 @@ validate_restore_rules() {
         chain=${fields[1]}
         case "$table:$chain" in nat:CM_DNAT_RULES|nat:CM_SNAT_RULES|filter:CM_INPUT|filter:CM_FORWARD) ;; *) return 1 ;; esac
         [[ -n "${declared[$table:$chain]:-}" ]] || return 1
-        proto=; port=; orig_port=; source=; dest=; iface=; marker=; target_ip=; target_port=; ctstate=; state=; jtarget=
+        proto=; port=; orig_port=; source=; dest=; iface=; marker=; target_ip=; target_port=; ctstate=; state=; state_value=; jtarget=
         local -a unknown_tokens=()
         for ((i=2; i<${#fields[@]}; i++)); do
             case "${fields[i]}" in
@@ -1717,8 +1736,8 @@ validate_restore_rules() {
                 --ctorigdstport) ((i+=1)); orig_port=${fields[i]} ;;
                 --ctstate) ((i+=1)); ctstate=${fields[i]} ;;
                 --state) ((i+=1)); state=${fields[i]} ;;
-                -s) ((i+=1)); source=${fields[i]} ;;
-                -d) ((i+=1)); dest=${fields[i]} ;;
+                -s) ((i+=1)); source=${fields[i]%/32} ;;
+                -d) ((i+=1)); dest=${fields[i]%/32} ;;
                 -o) ((i+=1)); iface=${fields[i]} ;;
                 --to-destination) ((i+=1)); target_ip=${fields[i]%:*}; target_port=${fields[i]##*:} ;;
                 --comment)
@@ -1736,6 +1755,9 @@ validate_restore_rules() {
         [[ -n "$jtarget" ]] || return 1
         [[ "$proto" == tcp || "$proto" == udp ]] || return 1
         [[ "$port" =~ ^[0-9]+$ ]] || return 1
+        if [[ -n "$state" && -z "$ctstate" ]] || [[ -z "$state" && -n "$ctstate" ]]; then
+            state_value=${state:-$ctstate}
+        fi
         case "$table:$chain:$marker" in
             filter:CM_INPUT:COMP_MANIYA:v3:*:input)
                 [[ "$jtarget" == ACCEPT && -z "$ctstate" && -z "$state" && -z "$source" && -z "$dest" && -z "$iface" ]] || return 1
@@ -1744,16 +1766,18 @@ validate_restore_rules() {
                 [[ "$jtarget" == DNAT && -z "$source" && -z "$dest" && -z "$iface" ]] || return 1
                 validate_port "$port" && validate_ipv4 "$target_ip" && validate_port "$target_port" || return 1 ;;
             filter:CM_FORWARD:COMP_MANIYA:v3:*:fwd:in)
-                [[ "$jtarget" == ACCEPT && "$state" == "NEW,ESTABLISHED,RELATED" && -z "$ctstate" && -z "$iface" && -z "$orig_port" ]] || return 1
+                [[ "$jtarget" == ACCEPT && -z "$iface" && -z "$orig_port" ]] || return 1
+                validate_restore_state_set "$state_value" NEW ESTABLISHED RELATED || return 1
                 validate_ipv4 "$dest" && validate_port "$port" || return 1 ;;
             filter:CM_FORWARD:COMP_MANIYA:v3:*:fwd:out)
-                [[ "$jtarget" == ACCEPT && "$state" == "ESTABLISHED,RELATED" && -z "$ctstate" && -z "$iface" && -z "$orig_port" ]] || return 1
+                [[ "$jtarget" == ACCEPT && -z "$iface" && -z "$orig_port" ]] || return 1
+                validate_restore_state_set "$state_value" ESTABLISHED RELATED || return 1
                 validate_ipv4 "$source" && validate_port "$port" || return 1 ;;
             nat:CM_SNAT_RULES:COMP_MANIYA:v3:*:masq)
-                [[ "$jtarget" == MASQUERADE && "$ctstate" == DNAT && -z "$state" && -z "$source" && "$iface" =~ ^[a-zA-Z0-9_.:@-]+$ ]] || return 1
+                [[ "$jtarget" == MASQUERADE && "$state_value" == DNAT && -z "$source" && "$iface" =~ ^[a-zA-Z0-9_.:@-]+$ ]] || return 1
                 validate_ipv4 "$dest" && validate_port "$port" && validate_port "$orig_port" || return 1 ;;
             filter:CM_FORWARD:COMP_MANIYA:v3:lock:*:drop)
-                [[ "$jtarget" == DROP && "$ctstate" == NEW && -z "$state" && -z "$source" && -z "$iface" && -n "$orig_port" ]] || return 1
+                [[ "$jtarget" == DROP && "$state_value" == NEW && -z "$source" && -z "$iface" && -n "$orig_port" ]] || return 1
                 validate_ipv4 "$dest" && validate_port "$port" && validate_port "$orig_port" || return 1 ;;
             filter:CM_FORWARD:COMP_MANIYA:v3:lock:*:allow)
                 [[ "$jtarget" == ACCEPT && -z "$ctstate" && -z "$state" && -n "$orig_port" ]] || return 1
