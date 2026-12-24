@@ -1694,7 +1694,7 @@ validate_restore_rules() {
                 table=; continue ;;
         esac
         [[ -n "$table" ]] || return 1
-        if [[ "$line" =~ ^:([A-Za-z_][A-Za-z0-9_]*)[[:space:]]\[([0-9]+:[0-9]+)\]$ ]]; then
+        if [[ "$line" =~ ^:([A-Za-z_][A-Za-z0-9_]*)[[:space:]]-[[:space:]]\[([0-9]+:[0-9]+)\]$ ]]; then
             chain=${BASH_REMATCH[1]}
             case "$table:$chain" in nat:CM_DNAT_RULES|nat:CM_SNAT_RULES|filter:CM_INPUT|filter:CM_FORWARD) ;; *) return 1 ;; esac
             [[ -z "${declared[$table:$chain]:-}" ]] || return 1
